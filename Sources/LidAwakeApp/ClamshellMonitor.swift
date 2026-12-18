@@ -3,67 +3,16 @@ import CoreGraphics
 import Foundation
 import IOKit
 
-/// Watches `IOPMrootDomain`'s `AppleClamshellState` and reports the moment the lid closes.
-/// The notification only says "something about this service changed", so every message
-/// re-reads the property and the transition is derived here.
-final class ClamshellMonitor {
-    var onLidClosed: (() -> Void)?
-
-    private var service: io_service_t = IO_OBJECT_NULL
-    private var notificationPort: IONotificationPortRef?
-    private var notification: io_object_t = IO_OBJECT_NULL
-    private var lastKnownClosed: Bool?
-
-    deinit {
-        if notification != IO_OBJECT_NULL {
-            IOObjectRelease(notification)
-        }
-        if let notificationPort {
-            IONotificationPortDestroy(notificationPort)
-        }
-        if service != IO_OBJECT_NULL {
-            IOObjectRelease(service)
-        }
-    }
-
-    func start() {
-        guard service == IO_OBJECT_NULL, let matching = IOServiceMatching("IOPMrootDomain") else { return }
-        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard rootDomain != IO_OBJECT_NULL else { return }
-        service = rootDomain
-
-        // A lid that is already closed at launch must not fire the handler.
-        lastKnownClosed = readClamshellClosed()
-
-        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
-        notificationPort = port
-
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        let result = IOServiceAddInterestNotification(
-            port,
-            service,
-            kIOGeneralInterest,
-            { context, _, _, _ in
-                guard let context else { return }
-                let monitor = Unmanaged<ClamshellMonitor>.fromOpaque(context).takeUnretainedValue()
-                monitor.handleInterestNotification()
-            },
-            context,
-            &notification
-        )
-        guard result == KERN_SUCCESS else {
-            IONotificationPortDestroy(port)
-            notificationPort = nil
-            return
-        }
-
-        if let source = IONotificationPortGetRunLoopSource(port)?.takeUnretainedValue() {
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-    }
-
-    func readClamshellClosed() -> Bool? {
+/// Reads the lid and display state. The app polls it on its status timer and lets
+/// `LidDisplaySleepTrigger` judge the current state, instead of reacting to a lid-close
+/// notification that is easy to miss or to receive before the rest of the state has settled.
+enum ClamshellMonitor {
+    /// `IOPMrootDomain`'s `AppleClamshellState`; nil when it cannot be read.
+    static func readClamshellClosed() -> Bool? {
+        guard let matching = IOServiceMatching("IOPMrootDomain") else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
         guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
         return IORegistryEntryCreateCFProperty(
             service,
             "AppleClamshellState" as CFString,
@@ -81,13 +30,5 @@ final class ClamshellMonitor {
             }
             return CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) == 0
         }
-    }
-
-    private func handleInterestNotification() {
-        let closed = readClamshellClosed()
-        let wasClosed = lastKnownClosed
-        lastKnownClosed = closed
-        guard closed == true, wasClosed != true else { return }
-        onLidClosed?()
     }
 }

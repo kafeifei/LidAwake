@@ -18,7 +18,8 @@ if /usr/bin/grep -n "/Users/" \
 fi
 
 /usr/bin/swift test -Xswiftc -warnings-as-errors
-/bin/zsh -n Scripts/build-app.sh Scripts/check.sh Scripts/install-app.sh Scripts/release.sh Scripts/uninstall.sh
+/bin/zsh -n Scripts/build-app.sh Scripts/check.sh Scripts/install-app.sh Scripts/release.sh Scripts/test-uninstall.sh Scripts/uninstall.sh
+/bin/zsh Scripts/test-uninstall.sh
 /usr/bin/osacompile -o .build/uninstall-privileged.scpt Scripts/uninstall-privileged.applescript
 /usr/bin/plutil -lint \
     Resources/Info.plist \

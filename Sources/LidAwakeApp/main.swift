@@ -237,7 +237,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var chargeLimit: Int?
     private var menuState = MenuState.starting("正在确认状态…")
     private var batteryAwakeSubmenuShowsStop = false
-    private let clamshellMonitor = ClamshellMonitor()
+    private var lidDisplaySleepTrigger = LidDisplaySleepTrigger()
     /// Lazy so the delegates (`self`) exist before the updater starts; the first
     /// access happens in `configureMenu()`, so the updater still starts at launch.
     private lazy var updaterController = SPUStandardUpdaterController(
@@ -252,7 +252,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var pendingImmediateInstall: (() -> Void)?
     private var menuIsOpen = false
     private var latestStatus: HelperStatus?
-    private var lidCloseCheckIsScheduled = false
     /// Lazy so a launch that only relocates the app never opens a MIDI client.
     private lazy var adi2Controller = ADI2Controller()
     private let adi2VolumeView = ADI2VolumeView()
@@ -296,11 +295,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         )
         RunLoop.main.add(refreshTimer, forMode: .common)
         timer = refreshTimer
-
-        clamshellMonitor.onLidClosed = { [weak self] in
-            self?.scheduleLidCloseDisplaySleep()
-        }
-        clamshellMonitor.start()
 
         adi2Controller.onChange = { [weak self] in
             self?.updateADI2MenuItems()
@@ -357,24 +351,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    /// The helper may still be reacting to the lid event, so the decision waits a second and
-    /// then re-checks every input. One lid close schedules at most one check.
-    private func scheduleLidCloseDisplaySleep() {
-        guard !lidCloseCheckIsScheduled else { return }
-        lidCloseCheckIsScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self else { return }
-            self.lidCloseCheckIsScheduled = false
-            self.sleepDisplayIfLidIsStillClosed()
-        }
-    }
-
-    private func sleepDisplayIfLidIsStillClosed() {
-        refreshStatus()
-        guard LidAwakePolicy.shouldSleepDisplayOnLidClose(
-            clamshellClosed: clamshellMonitor.readClamshellClosed() == true,
+    /// With `SleepDisabled` set, a shut lid leaves the built-in display lit. Runs on every
+    /// status tick and judges the current state, so the order in which the lid, the power
+    /// adapter and an external display change does not matter.
+    private func sleepDisplayIfLidIsClosed() {
+        guard lidDisplaySleepTrigger.shouldSleepDisplay(
+            clamshellClosed: ClamshellMonitor.readClamshellClosed(),
             sleepDisabled: currentSleepDisabled,
-            hasExternalDisplay: ClamshellMonitor.hasExternalDisplay()
+            hasExternalDisplay: ClamshellMonitor.hasExternalDisplay(),
+            uptime: ProcessInfo.processInfo.systemUptime
         ) else {
             return
         }
@@ -395,10 +380,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     /// A stale status says nothing about the current `SleepDisabled`.
     private var currentSleepDisabled: Bool? {
-        guard let latestStatus, Date().timeIntervalSince(latestStatus.updatedAt) <= 25 else {
-            return nil
-        }
-        return latestStatus.sleepDisabled
+        helperIsResponding ? latestStatus?.sleepDisabled : nil
+    }
+
+    /// True while some helper, current or outdated, keeps the status file fresh.
+    private var helperIsResponding: Bool {
+        guard let latestStatus else { return false }
+        return Date().timeIntervalSince(latestStatus.updatedAt) <= 25
     }
 
     private func configureMenu() {
@@ -540,11 +528,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.setupError = ("后台服务未安装", error.localizedDescription)
-                    self?.helperRetryMenuItem.isHidden = false
-                    self?.helperRetryMenuItem.toolTip = error.localizedDescription
-                    self?.statusMenuItem.toolTip = error.localizedDescription
-                    self?.setState(.error("后台服务未安装"))
+                    guard let self else { return }
+                    // A cancelled update leaves the previous helper in charge of sleep; say so
+                    // instead of claiming nothing is installed.
+                    self.refreshStatus()
+                    let state = self.helperIsResponding ? "后台服务未更新，旧版仍在运行" : "后台服务未安装"
+                    self.setupError = (state, error.localizedDescription)
+                    self.helperRetryMenuItem.isHidden = false
+                    self.helperRetryMenuItem.toolTip = error.localizedDescription
+                    self.statusMenuItem.toolTip = error.localizedDescription
+                    self.setState(.error(state))
                 }
             }
         }
@@ -556,32 +549,37 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateUpdateMenuItems()
         updateStatusButton()
 
+        // Read the status before looking at `setupError`: a helper that could not be updated
+        // is still running, and the lid display logic needs its current `SleepDisabled`.
+        let data = FileManager.default.contents(atPath: AppConstants.statusPath)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        latestStatus = data.flatMap { try? decoder.decode(HelperStatus.self, from: $0) }
+
         if let setupError {
             statusMenuItem.toolTip = setupError.detail
             setState(.error(setupError.state))
             return
         }
 
-        guard let data = FileManager.default.contents(atPath: AppConstants.statusPath) else {
-            latestStatus = nil
+        guard data != nil else {
             setState(.starting("正在等待后台服务…"))
             return
         }
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let status = try? decoder.decode(HelperStatus.self, from: data) else {
-            latestStatus = nil
+        guard let status = latestStatus else {
             setState(.error("状态文件异常"))
             return
         }
 
-        latestStatus = status
-
-        if Date().timeIntervalSince(status.updatedAt) > 25 {
+        if !helperIsResponding {
+            // Offer the reinstall here too; otherwise the only way out is restarting the app.
+            helperRetryMenuItem.isHidden = false
+            helperRetryMenuItem.toolTip = "后台服务超过 25 秒没有更新状态"
             setState(.error("后台服务无响应"))
             return
         }
+        helperRetryMenuItem.isHidden = true
 
         enabledMenuItem.state = status.policyEnabled ? .on : .off
         updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil)
@@ -689,12 +687,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func readConfiguration() -> LidAwakeConfiguration? {
-        guard let data = FileManager.default.contents(atPath: LidAwakePaths.configurationPath) else {
-            return nil
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(LidAwakeConfiguration.self, from: data)
+        LidAwakeConfiguration.decode(FileManager.default.contents(atPath: LidAwakePaths.configurationPath))
     }
 
     private func writeConfiguration(_ configuration: LidAwakeConfiguration) throws {
@@ -720,7 +713,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func togglePolicy() {
-        var configuration = readConfiguration() ?? LidAwakeConfiguration(enabled: true)
+        var configuration = readConfiguration() ?? .unreadableFallback
         configuration.enabled.toggle()
         do {
             try writeConfiguration(configuration)
@@ -741,7 +734,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func writeBatteryAwakeUntil(_ until: Date?) {
-        var configuration = readConfiguration() ?? LidAwakeConfiguration(enabled: true)
+        var configuration = readConfiguration() ?? .unreadableFallback
         configuration.batteryAwakeUntil = until
         do {
             try writeConfiguration(configuration)
@@ -802,6 +795,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func statusTimerFired() {
         refreshStatus()
+        sleepDisplayIfLidIsClosed()
         adi2Controller.tick()
         // Picks the tap up as soon as the Accessibility permission is granted.
         if !volumeKeyTap.isRunning, UserDefaults.standard.bool(forKey: Self.adi2VolumeKeysDefaultsKey) {
@@ -1030,6 +1024,18 @@ extension AppDelegate: SPUStandardUserDriverDelegate {
 
     func standardUserDriverWillFinishUpdateSession() {
         setPendingUpdateVersion(nil)
+    }
+}
+
+// The uninstall script puts the login item back when the administrator step is cancelled.
+if CommandLine.arguments.dropFirst().first == "--register-login-item" {
+    do {
+        try LoginItemRegistration.ensureRegistered()
+        exit(EXIT_SUCCESS)
+    } catch {
+        let message = "LidAwake: 无法注册登录项：\(error.localizedDescription)\n"
+        FileHandle.standardError.write(Data(message.utf8))
+        exit(EXIT_FAILURE)
     }
 }
 

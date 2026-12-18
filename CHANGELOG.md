@@ -2,6 +2,15 @@
 
 All notable changes to LidAwake are documented in this file.
 
+## 0.2.8 - 2026-12-18
+
+- Fix the Mac staying awake until the battery is empty when the power adapter is unplugged while the lid is already shut. macOS only evaluates clamshell sleep when the lid or the power source changes, so clearing `SleepDisabled` afterwards never put it to sleep, and apps holding idle-sleep assertions kept it running. The helper now runs `pmset sleepnow` once the Mac has been awake for about 30 seconds on battery with sleep allowed and the lid shut. The same gap affected a battery session that expired or hit the low-battery threshold behind a shut lid, which made the 20% protection ineffective there.
+- The built-in display is now put to sleep whenever "lid shut, sleep disabled, no external display" becomes true, not only in the second after the lid closes. Closing the lid and then plugging in, unplugging the external display with the lid shut, and launching the app with the lid already shut are all covered.
+- Cancelling the administrator prompt during uninstall no longer leaves the helper running without an app: the authorization comes first, and on failure the login item is restored and nothing is removed.
+- When a helper update is cancelled, the menu says the previous helper is still running instead of “后台服务未安装”, and the app keeps reading its status so the lid display logic continues to work. “重试安装后台服务…” is also offered when the helper stops responding.
+- With a missing or unreadable configuration file, the first click on “插电时合盖保持运行” now turns the policy on instead of writing “off” again, and starting or stopping a battery session no longer switches the policy on as a side effect.
+- The helper's decisions moved into `HelperReconciler` behind a `HelperSystem` protocol, with scenario tests that replay event sequences against a simulated Mac; `Scripts/test-uninstall.sh` exercises the uninstall script with the administrator step stubbed. `CONTRIBUTING.md` gains a hardware checklist. Helper version 6: the first launch after updating asks for administrator authorization once.
+
 ## 0.2.7 - 2026-11-12
 
 - Fix a startup crash on Mac Studio and other Macs where PowerUI rejects charge-limit queries. The runtime bridge now treats all three `NSError **` outputs as autoreleasing, preventing an error object from being released twice when the autorelease pool drains.

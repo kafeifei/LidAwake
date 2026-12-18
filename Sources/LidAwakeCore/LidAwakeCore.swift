@@ -1,7 +1,7 @@
 import Foundation
 
 public enum LidAwakeProtocol {
-    public static let helperVersion = 5
+    public static let helperVersion = 6
     public static let helperLabel = "com.kafeifei.LidAwake.helper"
 }
 
@@ -104,6 +104,17 @@ public struct LidAwakeConfiguration: Codable, Sendable {
             Int.self,
             forKey: .batteryAwakeMinimumPercent
         ) ?? 20
+    }
+
+    /// What a missing or unreadable configuration file means. The helper falls back to normal
+    /// sleep, and the app starts from the same value so a toggle flips what is actually in force.
+    public static let unreadableFallback = LidAwakeConfiguration(enabled: false)
+
+    public static func decode(_ data: Data?) -> LidAwakeConfiguration? {
+        guard let data else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(LidAwakeConfiguration.self, from: data)
     }
 }
 
@@ -213,6 +224,18 @@ public enum LidAwakePolicy {
         hasExternalDisplay: Bool
     ) -> Bool {
         clamshellClosed && sleepDisabled == true && !hasExternalDisplay
+    }
+
+    /// On battery with sleep allowed, a shut lid means the Mac belongs asleep. macOS only
+    /// evaluates clamshell sleep when the lid or the power source changes, so a lid that was
+    /// already shut while `SleepDisabled` was still set stays awake after the flag is cleared.
+    /// An unknown lid state or `SleepDisabled` is treated as "do nothing".
+    public static func shouldSleepWithLidClosed(
+        powerSource: DetectedPowerSource,
+        sleepDisabled: Bool?,
+        clamshellClosed: Bool?
+    ) -> Bool {
+        powerSource == .battery && sleepDisabled == false && clamshellClosed == true
     }
 
     public static func parseSleepDisabled(fromPMSetOutput output: String) -> Bool? {

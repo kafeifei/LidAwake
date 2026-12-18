@@ -85,22 +85,15 @@ private final class StatusWriter {
     }
 }
 
-private final class PowerMonitor {
+private final class PowerMonitor: HelperSystem {
     private let configurationPath: String
     private let runner = CommandRunner()
     private let statusWriter = StatusWriter()
-    private let configurationDecoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }()
     private var notificationSource: CFRunLoopSource?
     private var timer: Timer?
     private var terminationSources: [DispatchSourceSignal] = []
     private var isReconciling = false
-    /// Expiry of a session that already ended on low battery. Recharging above the
-    /// threshold must not resurrect it; only a newly configured expiry starts a session.
-    private var lowBatteryStoppedUntil: Date?
+    private var reconciler = HelperReconciler()
 
     init(configurationPath: String) {
         self.configurationPath = configurationPath
@@ -206,81 +199,64 @@ private final class PowerMonitor {
         isReconciling = true
         defer { isReconciling = false }
 
-        let now = Date()
-        let powerSource = readPowerSource()
-        let telemetry = readPowerTelemetry(powerSource: powerSource)
-        let configuration = readConfiguration()
-        let batteryPercent = readBatteryPercent()
-
-        if lowBatteryStoppedUntil != configuration.batteryAwakeUntil {
-            lowBatteryStoppedUntil = nil
-        }
-
-        let sessionActive = lowBatteryStoppedUntil == nil && LidAwakePolicy.batteryAwakeSessionIsActive(
-            until: configuration.batteryAwakeUntil,
-            batteryPercent: batteryPercent,
-            minimumPercent: configuration.batteryAwakeMinimumPercent,
-            now: now
+        let outcome = reconciler.reconcile(
+            system: self,
+            configuration: readConfiguration(),
+            now: Date()
         )
-
-        var stopReason: BatteryAwakeStopReason?
-        if let until = configuration.batteryAwakeUntil, !sessionActive {
-            stopReason = until <= now ? .expired : .lowBattery
-            if stopReason == .lowBattery {
-                lowBatteryStoppedUntil = until
-            }
-        }
-
-        let desiredSleepDisabled = LidAwakePolicy.shouldDisableSleep(
-            for: powerSource,
-            policyEnabled: configuration.enabled,
-            batteryAwakeSessionActive: sessionActive
-        )
-        var currentSleepDisabled = readSleepDisabled()
-        var detail: String?
-        if stopReason == .lowBattery {
-            detail = "battery awake stopped: low battery"
-        }
-
-        if currentSleepDisabled != desiredSleepDisabled {
-            let result = setSleepDisabled(desiredSleepDisabled)
-            if result.exitCode != 0 {
-                detail = "pmset failed: " + concise(result.output)
-            }
-            currentSleepDisabled = readSleepDisabled()
-        }
-
-        if powerSource == .unknown {
-            let restoreResult = setSleepDisabled(false)
-            currentSleepDisabled = readSleepDisabled()
-            detail = restoreResult.exitCode == 0
-                ? "unknown power source; restored normal sleep"
-                : "unknown power source and restore failed: " + concise(restoreResult.output)
-        }
-
-        let matchesPolicy = currentSleepDisabled == desiredSleepDisabled
-        let mode: HelperMode
-        if powerSource == .unknown || !matchesPolicy {
-            mode = .error
-        } else {
-            mode = desiredSleepDisabled ? .awake : .normal
-        }
+        let telemetry = readPowerTelemetry(powerSource: outcome.powerSource)
 
         statusWriter.write(HelperStatus(
             version: HelperConstants.version,
-            policyEnabled: configuration.enabled,
-            mode: mode,
-            powerSource: powerSource,
-            sleepDisabled: currentSleepDisabled,
+            policyEnabled: outcome.policyEnabled,
+            mode: outcome.mode,
+            powerSource: outcome.powerSource,
+            sleepDisabled: outcome.sleepDisabled,
             adapterWatts: telemetry.adapterWatts,
             batteryWatts: telemetry.batteryWatts,
             batteryFlow: telemetry.batteryFlow,
-            batteryAwakeUntil: sessionActive ? configuration.batteryAwakeUntil : nil,
-            batteryAwakeStopReason: stopReason,
+            batteryAwakeUntil: outcome.batteryAwakeUntil,
+            batteryAwakeStopReason: outcome.batteryAwakeStopReason,
             updatedAt: Date(),
             trigger: trigger,
-            detail: detail
+            detail: outcome.detail
         ))
+    }
+
+    // MARK: HelperSystem
+
+    func powerSource() -> DetectedPowerSource { readPowerSource() }
+
+    func batteryPercent() -> Int? { readBatteryPercent() }
+
+    func sleepDisabled() -> Bool? { readSleepDisabled() }
+
+    func clamshellClosed() -> Bool? {
+        guard let matching = IOServiceMatching("IOPMrootDomain") else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        return IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? Bool
+    }
+
+    func awakeUptime() -> TimeInterval {
+        // CLOCK_UPTIME_RAW stops while the Mac sleeps.
+        TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
+    }
+
+    func setSleepDisabled(_ disabled: Bool) -> String? {
+        let result = runner.run(HelperConstants.pmsetPath, arguments: ["disablesleep", disabled ? "1" : "0"])
+        return result.exitCode == 0 ? nil : result.output
+    }
+
+    func requestSleep() -> String? {
+        let result = runner.run(HelperConstants.pmsetPath, arguments: ["sleepnow"])
+        return result.exitCode == 0 ? nil : result.output
     }
 
     private func readPowerSource() -> DetectedPowerSource {
@@ -327,14 +303,8 @@ private final class PowerMonitor {
     }
 
     private func readConfiguration() -> LidAwakeConfiguration {
-        guard let data = FileManager.default.contents(atPath: configurationPath),
-              let configuration = try? configurationDecoder.decode(
-                  LidAwakeConfiguration.self,
-                  from: data
-              ) else {
-            return LidAwakeConfiguration(enabled: false)
-        }
-        return configuration
+        LidAwakeConfiguration.decode(FileManager.default.contents(atPath: configurationPath))
+            ?? .unreadableFallback
     }
 
     private func readPowerTelemetry(powerSource: DetectedPowerSource) -> PowerTelemetry {
@@ -393,17 +363,6 @@ private final class PowerMonitor {
             return Int64(Int16(bitPattern: UInt16(rawValue)))
         }
         return rawValue
-    }
-
-    private func setSleepDisabled(_ disabled: Bool) -> CommandResult {
-        runner.run(HelperConstants.pmsetPath, arguments: ["disablesleep", disabled ? "1" : "0"])
-    }
-
-    private func concise(_ text: String) -> String {
-        let collapsed = text
-            .split(whereSeparator: \Character.isWhitespace)
-            .joined(separator: " ")
-        return String(collapsed.prefix(240))
     }
 }
 

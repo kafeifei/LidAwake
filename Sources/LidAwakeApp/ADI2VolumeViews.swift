@@ -68,7 +68,6 @@ private final class VolumeStepButton: NSButton {
 final class ADI2VolumeView: NSView {
     private let deviceIcon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "ADI-2")
-    private let outputLabel = NSTextField(labelWithString: "")
     private enum Route: Equatable { case dac(ADI2Output?), system(UInt32?) }
     private var route = Route.dac(nil)
     private var systemDevice: SystemVolume?
@@ -88,18 +87,15 @@ final class ADI2VolumeView: NSView {
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 294, height: 34))
-        deviceIcon.contentTintColor = .secondaryLabelColor
+        super.init(frame: NSRect(x: 0, y: 0, width: NanoDashboard.contentWidth, height: 34))
+        deviceIcon.contentTintColor = NanoStyle.secondary
+        titleLabel.textColor = NanoStyle.ink
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        outputLabel.font = .systemFont(ofSize: 10.5)
-        outputLabel.lineBreakMode = .byTruncatingTail
-        outputLabel.textColor = .secondaryLabelColor
-        addSubview(outputLabel)
         addSubview(deviceIcon)
         slider.controlSize = .small
-        slider.trackFillColor = .labelColor
+        slider.trackFillColor = NanoStyle.ink
         descriptionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        descriptionLabel.textColor = .labelColor
+        descriptionLabel.textColor = NanoStyle.ink
         descriptionLabel.alignment = .right
         descriptionLabel.lineBreakMode = .byTruncatingTail
         curveShortcut.target = self
@@ -128,6 +124,7 @@ final class ADI2VolumeView: NSView {
         button.imagePosition = .imageOnly
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         button.toolTip = label
+        button.contentTintColor = NanoStyle.ink
         button.setAccessibilityLabel(label)
         button.target = self
         button.action = #selector(buttonPressed(_:))
@@ -149,18 +146,20 @@ final class ADI2VolumeView: NSView {
     override func layout() {
         super.layout()
         deviceIcon.frame = NSRect(x: 6, y: 7, width: 19, height: 20)
-        titleLabel.frame = NSRect(x: 29, y: 1, width: 52, height: 16)
-        outputLabel.frame = NSRect(x: 29, y: 17, width: 53, height: 16)
-        quieter.frame = NSRect(x: 81, y: 4, width: 21, height: 26)
-        slider.frame = NSRect(x: 104, y: 6, width: 68, height: 22)
-        louder.frame = NSRect(x: 174, y: 4, width: 21, height: 26)
+        titleLabel.frame = NSRect(x: 29, y: 8, width: 44, height: 18)
+        let start: CGFloat = titleLabel.isHidden ? 31 : 75
+        quieter.frame = NSRect(x: start, y: 4, width: 21, height: 26)
+        let plusX = bounds.width - 114
+        slider.frame = NSRect(x: start + 23, y: 6, width: max(0, plusX - 25 - start), height: 22)
+        louder.frame = NSRect(x: plusX, y: 4, width: 21, height: 26)
+        let readingX = louder.frame.maxX
         if curveShortcut.superview != nil {
-            descriptionLabel.frame = NSRect(x: 195, y: 0, width: 69, height: 17)
-            curveShortcut.frame = NSRect(x: 195, y: 17, width: 69, height: 17)
+            descriptionLabel.frame = NSRect(x: readingX, y: 0, width: 63, height: 17)
+            curveShortcut.frame = NSRect(x: readingX, y: 17, width: 63, height: 17)
         } else {
-            descriptionLabel.frame = NSRect(x: 195, y: 8, width: 69, height: 18)
+            descriptionLabel.frame = NSRect(x: readingX, y: 8, width: 63, height: 18)
         }
-        mute.frame = NSRect(x: 265, y: 4, width: 24, height: 26)
+        mute.frame = NSRect(x: bounds.width - 29, y: 4, width: 24, height: 26)
     }
 
     private func select(_ next: Route, symbol: String, title: String, detail: String) {
@@ -168,23 +167,31 @@ final class ADI2VolumeView: NSView {
             if slider.tracking { changedDuringDrag = true }
             quieter.cancelHold()
             louder.cancelHold()
+            needsLayout = true
         }
         route = next
-        deviceIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        let name = title + " · " + detail
+        deviceIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
         titleLabel.stringValue = title
-        outputLabel.stringValue = detail
-        outputLabel.toolTip = detail
-        slider.setAccessibilityLabel(title + " " + detail + " 音量")
+        if case .system = next { titleLabel.isHidden = true } else { titleLabel.isHidden = false }
+        if deviceIcon.toolTip != name {
+            deviceIcon.toolTip = name
+            titleLabel.toolTip = name
+            slider.toolTip = name
+            slider.setAccessibilityLabel(title + " " + detail + " 音量")
+        }
     }
 
     func update(system device: SystemVolume?) {
         showCurveShortcut(false)
         systemDevice = device
         let name = device?.name ?? "无输出"
-        let builtIn = name.contains("扬声器") || name.hasSuffix(" Speakers")
-        select(.system(device?.device), symbol: "hifispeaker", title: "系统",
-               detail: builtIn ? "扬声器" : name)
-        outputLabel.toolTip = name
+        let symbol: String
+        if name.localizedCaseInsensitiveContains("airpods max") { symbol = "headphones" }
+        else if name.localizedCaseInsensitiveContains("airpods") { symbol = "airpods" }
+        else if name.contains("耳机") || name.localizedCaseInsensitiveContains("headphone") { symbol = "headphones" }
+        else { symbol = "hifispeaker" }
+        select(.system(device?.device), symbol: symbol, title: "系统", detail: name)
         let level = device?.level.map(Double.init)
         let canAdjust = device?.canAdjust == true && level != nil
         slider.isEnabled = canAdjust
@@ -206,8 +213,14 @@ final class ADI2VolumeView: NSView {
 
     func update(output: ADI2Output?, state: ADI2Controller.OutputState?, timedOut: Bool = false) {
         systemDevice = nil
-        select(.dac(output), symbol: output == .phones ? "headphones" : "speaker.wave.2",
-               title: "ADI-2", detail: output?.title ?? "DAC")
+        let symbol: String
+        switch output {
+        case .line: symbol = "speaker.wave.2"
+        case .phones: symbol = "headphones"
+        case .iem: symbol = "earpods"
+        case nil: symbol = "hifispeaker"
+        }
+        select(.dac(output), symbol: symbol, title: "ADI-2", detail: output?.title ?? "DAC")
         let ready = output != nil && state?.volumeTenths != nil
         let muted = state?.muted == true
         let locked = state?.locked == true
@@ -222,7 +235,7 @@ final class ADI2VolumeView: NSView {
         let text: String
         if let output, let tenths = state?.volumeTenths {
             text = muted ? "已静音" : ADI2Volume.text(tenths)
-            if locked { outputLabel.stringValue = "已锁定" }
+            if locked { titleLabel.stringValue = "已锁定" }
             slider.setAccessibilityLabel("ADI-2 " + output.title + " 音量")
             slider.displayPosition(curve.position(tenths))
         } else {
@@ -239,7 +252,7 @@ final class ADI2VolumeView: NSView {
         let muteLabel = muted ? "取消静音" : "静音"
         mute.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                              accessibilityDescription: muteLabel)
-        mute.contentTintColor = muted ? .controlAccentColor : .labelColor
+        mute.contentTintColor = muted ? .controlAccentColor : NanoStyle.ink
         mute.toolTip = muteLabel
         mute.setAccessibilityLabel(muteLabel)
     }
@@ -274,6 +287,7 @@ final class VolumeHUD {
     private static let fadeDuration: TimeInterval = 0.25
 
     private let panel: NSPanel
+    private let outsideClick: OutsideClickDismissal
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let valueLabel = NSTextField(labelWithString: "")
@@ -288,7 +302,8 @@ final class VolumeHUD {
     private var generation = 0
     weak var menuView: NSView?
 
-    init() {
+    init(outsideClick: OutsideClickDismissal = OutsideClickDismissal()) {
+        self.outsideClick = outsideClick
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 240, height: 72),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -396,8 +411,14 @@ final class VolumeHUD {
     /// before its normal timeout, without another key or knob event.
     func dismissLimit() {
         guard !curveShortcut.isHidden else { return }
+        dismiss()
+    }
+
+    func dismiss() {
         generation += 1
+        outsideClick.stop()
         hideTimer?.invalidate()
+        hideTimer = nil
         panel.orderOut(nil)
         showCurveShortcut(false)
     }
@@ -430,10 +451,12 @@ final class VolumeHUD {
         }
         panel.orderFrontRegardless()
         panel.displayIfNeeded()
+        outsideClick.start(contains: { [weak panel] in panel?.frame.contains($0) == true },
+                           dismiss: { [weak self] in self?.dismiss() })
 
         let shownGeneration = generation
         let duration = notice || !curveShortcut.isHidden ? 3.5 : Self.displayDuration
-        let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+        let timer = Timer(fire: Date(timeIntervalSinceNow: duration), interval: 0, repeats: false) { [weak self] _ in
             self?.fadeOut(ifStill: shownGeneration)
         }
         hideTimer = timer
@@ -448,7 +471,7 @@ final class VolumeHUD {
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             guard let self, shownGeneration == self.generation else { return }
-            self.panel.orderOut(nil)
+            self.dismiss()
         })
     }
 

@@ -39,9 +39,33 @@ final class CPUMonitor {
     }
 }
 
+/// XNU exposes the current dispatch pressure level even if the app started
+/// after the last pressure notification. Do not infer it from bytes in use.
+enum MemoryPressure: Equatable {
+    case normal, warning, critical, unknown
+
+    init(level: UInt32) {
+        switch UInt(level) {
+        case DispatchSource.MemoryPressureEvent.normal.rawValue: self = .normal
+        case DispatchSource.MemoryPressureEvent.warning.rawValue: self = .warning
+        case DispatchSource.MemoryPressureEvent.critical.rawValue: self = .critical
+        default: self = .unknown
+        }
+    }
+
+    static func current() -> Self {
+        var level: UInt32 = 0
+        var size = MemoryLayout.size(ofValue: level)
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
+              size == MemoryLayout<UInt32>.size else { return .unknown }
+        return Self(level: level)
+    }
+}
+
 struct MemoryStats: Equatable {
     let totalBytes: UInt64
     let usedBytes: UInt64
+    var pressure: MemoryPressure = .unknown
 
     var percentage: Double { totalBytes > 0 ? 100 * Double(usedBytes) / Double(totalBytes) : 0 }
     var usedGB: Double { Double(usedBytes) / 1_073_741_824 }
@@ -66,7 +90,8 @@ final class MemoryMonitor {
         }
         guard result == KERN_SUCCESS, totalBytes > 0 else { return nil }
         let usedBytes = Self.usedPages(stats) * UInt64(vm_kernel_page_size)
-        return MemoryStats(totalBytes: totalBytes, usedBytes: min(usedBytes, totalBytes))
+        return MemoryStats(totalBytes: totalBytes, usedBytes: min(usedBytes, totalBytes),
+                           pressure: .current())
     }
 
     static func usedPages(_ stats: vm_statistics64_data_t) -> UInt64 {

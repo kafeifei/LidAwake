@@ -2,10 +2,15 @@
 
 All notable changes to lidawake are documented in this file.
 
-## 0.3.0 - 2026-12-18
+## 0.3.0 - 2026-12-19
 
+- Combine CPU and GPU in one menu bar ring. A full turn represents 100% combined load. Above that, both arcs shrink proportionally and deepen in color. The center shows memory usage by height and memory pressure by color.
+- Give the dashboard more space and move wattage below each dial. Keep battery charge separate in both menu bar styles, with the exact level available on hover and in the dashboard.
+- Group live input and adapter rating under one plug icon. Keep separate readings for system draw and net battery power.
+- Move charge presets into one menu and combine sleep controls into one row. Hover for device names, memory capacity and detailed battery estimates.
+- Group the battery and monitoring controls on light surfaces, improve text contrast and show remaining runtime after unplugging at full charge.
+- Dismiss the dashboard and volume indicator on outside clicks without a global event tap. Keep controls, submenus and the volume curve shortcut interactive.
 - Use the display name **lidawake** in every language. The bundle ID, installation path, saved preferences and Sparkle feed remain unchanged.
-
 - Integrate Nano CPU, memory, GPU and network monitoring in a single configurable status item. Show usage gauges, power readings including ANE, system power and network history in a native popover.
 - Keep audio controls visible with or without an ADI-2. Use the default Core Audio output when the DAC is disconnected.
 - Keep separate battery, adapter rating, live input and system power readings and add a compact charge limit selector on supported laptops.

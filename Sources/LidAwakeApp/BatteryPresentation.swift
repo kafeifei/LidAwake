@@ -207,15 +207,17 @@ enum BatteryTextFormatter {
     static func estimate(for snapshot: BatterySnapshot, chargeLimit: Int?) -> String {
         let target = min(max(chargeLimit ?? 100, 1), 100)
 
-        if snapshot.isOnACPower && target < 100 && snapshot.percentage >= target && !snapshot.isCharging {
+        if !snapshot.isOnACPower {
+            guard let minutes = snapshot.timeToEmptyMinutes else { return "正在估算剩余时间…" }
+            return "预计还可使用 \(duration(minutes))"
+        }
+        if target < 100 && snapshot.percentage >= target && !snapshot.isCharging {
             if snapshot.percentage == target {
                 return "已充至 \(target)% 上限"
             }
             return "当前 \(snapshot.percentage)% · 上限 \(target)%"
         }
-        if snapshot.isCharged || snapshot.percentage >= 100 {
-            return target < 100 ? "已充至 \(target)% 上限" : "电池已充满"
-        }
+        if snapshot.isCharged || snapshot.percentage >= 100 { return "电池已充满" }
         if snapshot.isCharging {
             guard let minutes = BatteryChargeTimeEstimator.minutesToTarget(
                 currentPercentage: snapshot.percentage,
@@ -227,21 +229,35 @@ enum BatteryTextFormatter {
             if minutes == 0 { return "已充至 \(target)% 上限" }
             return "预计 \(duration(minutes))后充至 \(target)%"
         }
-        if !snapshot.isOnACPower {
-            guard let minutes = snapshot.timeToEmptyMinutes else { return "正在估算剩余时间…" }
-            return "预计还可使用 \(duration(minutes))"
-        }
         return "已接通电源，暂未充电"
     }
 
-    static func watts(_ value: Double?) -> String {
-        guard let value else { return "—" }
-        if abs(value) < 0.05 { return "0.0 W" }
-        return String(format: "%.1f W", value)
+    /// The clock is paired with the plug/bolt or battery symbol. The
+    /// complete description (including the target) stays available on hover.
+    static func timeLabel(for snapshot: BatterySnapshot, chargeLimit: Int?) -> String? {
+        let minutes: Int?
+        if !snapshot.isOnACPower {
+            minutes = snapshot.timeToEmptyMinutes
+        } else if snapshot.isCharging && !snapshot.isCharged {
+            minutes = BatteryChargeTimeEstimator.minutesToTarget(
+                currentPercentage: snapshot.percentage,
+                targetPercentage: min(max(chargeLimit ?? 100, 1), 100),
+                systemMinutesToFull: snapshot.timeToFullMinutes
+            )
+        } else {
+            return nil
+        }
+        guard let minutes else { return "…" }
+        guard minutes > 0 else { return nil }
+        let h = minutes / 60, m = minutes % 60
+        if h == 0 { return "\(m)m" }
+        return m == 0 ? "\(h)h" : "\(h)h \(m)m"
     }
 
-    static func powerTitle(adapterCapacityWatts: Int?) -> String {
-        adapterCapacityWatts.map { "电源 \($0)W" } ?? "电源"
+    static func wattNumber(_ value: Double?, signed: Bool = false) -> String? {
+        guard let value, value.isFinite else { return nil }
+        if abs(value) < 0.05 { return "0.0" }
+        return String(format: signed ? "%+.1f" : "%.1f", value)
     }
 
     private static func duration(_ totalMinutes: Int) -> String {
@@ -253,19 +269,47 @@ enum BatteryTextFormatter {
     }
 }
 
+/// Percentage and power state are independent. For example, a charge limit
+/// can leave a plugged-in machine at 80% without drawing charge.
+struct BatteryMark: Equatable {
+    let percentage: Int?
+    let charging: Bool
+    let plugged: Bool
+
+    init(_ percentage: Int?, charging: Bool, plugged: Bool) {
+        self.percentage = percentage.map { min(100, max(0, $0)) }
+        self.charging = charging
+        self.plugged = plugged
+    }
+
+    var text: String { percentage.map { "\($0)%" } ?? "—" }
+    var isLow: Bool { !charging && (percentage ?? 100) <= 10 }
+
+    var color: NSColor {
+        if charging { return NanoStyle.cpu }
+        return isLow ? NanoStyle.low : NanoStyle.battery
+    }
+
+    var symbol: String {
+        if charging { return "bolt.fill" }
+        if plugged { return "powerplug.fill" }
+        guard let percentage else { return "minus" }
+        return "battery.\(Int((Double(percentage) / 25).rounded()) * 25)"
+    }
+}
+
 enum BatteryMenuBarIcon {
     /// Metrics alone form the desktop button. Keep a small, clickable entry
     /// when all four are disabled, and preserve Sparkle's update indicator.
-    static func desktop(hasMetrics: Bool, showsUpdateBadge: Bool, appearance: NSAppearance) -> NSImage? {
+    static func desktop(hasMetrics: Bool, showsUpdateBadge: Bool, appearance: NSAppearance,
+                        rings: Bool = false) -> NSImage? {
         guard !hasMetrics || showsUpdateBadge else { return nil }
-        let width: CGFloat = hasMetrics ? 8 : 18
+        let width: CGFloat = hasMetrics ? 8 : (showsUpdateBadge ? 25 : 18)
         return NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
             appearance.performAsCurrentDrawingAppearance {
                 if !hasMetrics {
-                    NSColor.labelColor.setFill()
-                    for x in [2, 7.5, 13] {
-                        NSBezierPath(ovalIn: NSRect(x: x, y: 7.5, width: 3, height: 3)).fill()
-                    }
+                    let symbol = NanoGauge(rings: rings).menuSymbol
+                    NanoStyle.drawSymbol(symbol, in: NSRect(x: 0, y: 0, width: 18, height: 18), ink: .labelColor)
                 }
                 if showsUpdateBadge { drawUpdateBadge(width: width) }
             }
@@ -273,53 +317,71 @@ enum BatteryMenuBarIcon {
         }
     }
 
-    /// Keep the percentage legible even at very low charge. The adjacent
-    /// symbol distinguishes active charging from a connected idle adapter.
+    /// One gauge in either style. The exact level remains in the popover and tooltip.
     static func make(
-        percentage: Int?, isCharging: Bool, isOnACPower: Bool,
+        percentage: Int?, isCharging: Bool, isOnACPower: Bool, rings: Bool = false,
         showsUpdateBadge: Bool = false, appearance: NSAppearance? = nil
     ) -> NSImage {
-        let width: CGFloat = isOnACPower ? 49 : 37
-        return NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
+        let mark = BatteryMark(percentage, charging: isCharging, plugged: isOnACPower)
+        let style = NanoGauge(rings: rings)
+        let width = style.markWidth + (showsUpdateBadge ? 7 : 0)
+        return NSImage(size: NSSize(width: width, height: 18), flipped: false) { rect in
             let draw = {
-                let level = percentage.map { min(100, max(0, $0)) }
-                let box = NSRect(x: 0, y: 2, width: 33, height: 14)
-                let path = NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4)
-                let ink = NSColor.labelColor
-                let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                let inverse: NSColor = dark ? .black : .white
-                ink.withAlphaComponent(0.68).setFill()
-                path.fill()
-                NSBezierPath(roundedRect: NSRect(x: 34, y: 7, width: 2, height: 4), xRadius: 1, yRadius: 1).fill()
-                let text = (level.map { "\($0)%" } ?? "—") as NSString
-                let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
-                let size = text.size(withAttributes: [.font: font])
-                let origin = NSPoint(x: box.midX - size.width / 2, y: box.midY - size.height / 2)
-                text.draw(at: origin, withAttributes: [.font: font, .foregroundColor: inverse])
-                if let level {
-                    NSGraphicsContext.saveGraphicsState()
-                    path.addClip()
-                    NSRect(x: 0, y: 2, width: 33 * CGFloat(level) / 100, height: 14).clip()
-                    let fill = isCharging ? NSColor(srgbRed: 0.35, green: 0.89, blue: 0.69, alpha: 1)
-                        : level <= 10 ? .systemRed : ink
-                    fill.setFill()
-                    box.fill()
-                    let textInk: NSColor = isCharging || level <= 10 ? .black : inverse
-                    text.draw(at: origin, withAttributes: [.font: font, .foregroundColor: textInk])
-                    NSGraphicsContext.restoreGraphicsState()
-                }
-                if isOnACPower {
-                    let rect = NSRect(x: 38, y: 2, width: 11, height: 14)
-                    let symbol = isCharging ? "bolt.fill" : "powerplug.fill"
-                    NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.draw(in: rect)
-                    ink.setFill()
-                    rect.fill(using: .sourceAtop)
+                if rings {
+                    let center = NSPoint(x: style.markWidth / 2, y: rect.midY)
+                    NanoGauge.ring(center: center, radius: 8, width: 2,
+                                   progress: CGFloat(mark.percentage ?? 0) / 100,
+                                   color: mark.color, track: NSColor.labelColor.withAlphaComponent(0.19))
+                    let box = NSRect(x: center.x - 6, y: center.y - 6, width: 12, height: 12)
+                    NanoStyle.drawSymbol(mark.symbol, in: box, ink: mark.isLow ? NanoStyle.low : .labelColor)
+                } else {
+                    let body = NSRect(x: 0, y: rect.midY - 8, width: style.markWidth, height: 14)
+                    drawCell(mark, in: body)
                 }
                 if showsUpdateBadge { drawUpdateBadge(width: width) }
             }
             if let appearance { appearance.performAsCurrentDrawingAppearance(draw) } else { draw() }
             return true
         }
+    }
+
+    /// The terminal and the power symbol share the same 8 × 16 pt footprint as a load bar.
+    private static func drawCell(_ mark: BatteryMark, in box: NSRect) {
+        let ink = mark.isLow ? NanoStyle.low : NSColor.labelColor
+        NanoGauge.bar(value: mark.percentage, color: mark.color, track: ink, in: box)
+        let cap = NSRect(x: box.midX - 2, y: box.maxY + 1, width: 4, height: 1)
+        ink.withAlphaComponent(0.8).setFill()
+        NSBezierPath(roundedRect: cap, xRadius: 0.5, yRadius: 0.5).fill()
+        if mark.percentage == nil {
+            NanoStyle.drawSymbol(mark.symbol, in: box.insetBy(dx: 1, dy: 3), ink: ink)
+            return
+        }
+        guard mark.plugged || mark.charging else { return }
+
+        // Draw upright at menu-bar scale so both shapes fit inside the cell.
+        let symbol = NSBezierPath()
+        if mark.charging {
+            symbol.move(to: NSPoint(x: -2.6, y: -0.4))
+            symbol.line(to: NSPoint(x: 1.2, y: 4.3))
+            symbol.line(to: NSPoint(x: 0.4, y: 0.6))
+            symbol.line(to: NSPoint(x: 2.6, y: 0.6))
+            symbol.line(to: NSPoint(x: -1.2, y: -4.3))
+            symbol.line(to: NSPoint(x: -0.4, y: -0.4))
+            symbol.close()
+        } else {
+            symbol.appendRoundedRect(NSRect(x: -2.7, y: -2, width: 5.4, height: 4), xRadius: 1.2, yRadius: 1.2)
+            for x: CGFloat in [-2, 0.7] {
+                symbol.appendRoundedRect(NSRect(x: x, y: 1, width: 1.3, height: 3), xRadius: 0.5, yRadius: 0.5)
+            }
+            symbol.appendRoundedRect(NSRect(x: -0.8, y: -4, width: 1.6, height: 3), xRadius: 0.5, yRadius: 0.5)
+        }
+        symbol.transform(using: AffineTransform(translationByX: box.midX, byY: box.midY))
+        symbol.lineJoinStyle = .round
+        symbol.lineWidth = 1.5
+        NSColor.textBackgroundColor.withAlphaComponent(0.9).setStroke()
+        symbol.stroke()
+        NSColor.labelColor.setFill()
+        symbol.fill()
     }
 
     /// A filled red dot in the top-right corner, with the artwork behind it cleared so the
@@ -347,53 +409,27 @@ enum BatteryMenuBarIcon {
 }
 
 private final class BatteryGaugeView: NSView {
-    var percentage = 0 { didSet { if percentage != oldValue { needsDisplay = true } } }
-    var isCharging = false { didSet { if isCharging != oldValue { needsDisplay = true } } }
-
+    var mark = BatteryMark(nil, charging: false, plugged: false) {
+        didSet { if mark != oldValue { needsDisplay = true } }
+    }
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fraction = CGFloat(min(max(percentage, 0), 100)) / 100
-        let rect = NSRect(x: 0, y: 1, width: bounds.width - 4, height: bounds.height - 2)
-        let body = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
-        NSColor.labelColor.withAlphaComponent(0.17).setFill()
-        body.fill()
-        NSColor.secondaryLabelColor.setFill()
-        let terminal = NSRect(x: rect.maxX + 1.5, y: bounds.midY - 3, width: 2, height: 6)
-        NSBezierPath(roundedRect: terminal, xRadius: 1, yRadius: 1).fill()
-
-        let mint = NSColor(srgbRed: 0.35, green: 0.88, blue: 0.69, alpha: 1)
-        let color: NSColor = isCharging ? mint : (percentage <= 10 ? .systemRed : .labelColor)
-        NSGraphicsContext.saveGraphicsState()
-        body.addClip()
-        color.setFill()
-        NSRect(x: 0, y: rect.minY, width: rect.width * fraction, height: rect.height).fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        if isCharging {
-            let bolt = NSBezierPath()
-            bolt.move(to: NSPoint(x: 19, y: 0))
-            bolt.line(to: NSPoint(x: 11, y: 11))
-            bolt.line(to: NSPoint(x: 16, y: 11))
-            bolt.line(to: NSPoint(x: 15, y: 20))
-            bolt.line(to: NSPoint(x: 23, y: 8))
-            bolt.line(to: NSPoint(x: 18, y: 8))
-            bolt.close()
-            mint.setStroke()
-            bolt.lineWidth = 1
-            bolt.stroke()
-            NSColor(srgbRed: 0.07, green: 0.2, blue: 0.18, alpha: 1).setFill()
-            bolt.fill()
-        }
+        NanoGauge.ring(center: NSPoint(x: bounds.midX, y: bounds.midY), radius: 11, width: 2.5,
+                       progress: CGFloat(mark.percentage ?? 0) / 100,
+                       color: mark.color, track: NanoStyle.track, flipped: true)
+        NanoStyle.drawSymbol(mark.symbol, in: bounds.insetBy(dx: 5.5, dy: 5.5),
+                             ink: mark.percentage == nil ? NanoStyle.secondary : mark.color)
     }
 }
 
 final class BatterySummaryView: NSView {
-    private static let size = NSSize(width: 294, height: 77)
-    private let gauge = BatteryGaugeView(frame: NSRect(x: 7, y: 6, width: 38, height: 20))
+    private static let size = NSSize(width: NanoDashboard.contentWidth, height: 84)
+    private let gauge = BatteryGaugeView(frame: NSRect(x: 7, y: 3, width: 26, height: 26))
     private let percentageLabel = NSTextField(labelWithString: "—")
+    private let clock = NSImageView()
     private let estimateLabel = NSTextField(labelWithString: "正在读取电池…")
-    private let adapterValue = NSTextField(labelWithString: "—")
+    private let inputIcon = NSImageView()
     private let inputValue = NSTextField(labelWithString: "—")
     private let systemValue = NSTextField(labelWithString: "—")
     private let batteryValue = NSTextField(labelWithString: "—")
@@ -403,44 +439,38 @@ final class BatterySummaryView: NSView {
 
     init() {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
-        percentageLabel.font = .systemFont(ofSize: 21, weight: .semibold)
-        percentageLabel.frame = NSRect(x: 50, y: 2, width: 62, height: 28)
-        estimateLabel.font = .systemFont(ofSize: 12)
-        estimateLabel.textColor = .secondaryLabelColor
-        estimateLabel.alignment = .right
-        estimateLabel.lineBreakMode = .byTruncatingTail
+        percentageLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+        percentageLabel.textColor = NanoStyle.ink
+        percentageLabel.frame = NSRect(x: 38, y: 5, width: 59, height: 23)
+        clock.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        clock.contentTintColor = NanoStyle.secondary
+        clock.imageScaling = .scaleProportionallyUpOrDown
+        estimateLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        estimateLabel.textColor = NanoStyle.secondary
         addSubview(gauge)
         addSubview(percentageLabel)
+        addSubview(clock)
         addSubview(estimateLabel)
 
-        let columns = [
-            ("电源", "powerplug", "电源适配器额定功率", adapterValue),
-            ("输入", "arrow.down.to.line", "实时外部输入功率", inputValue),
-            ("电脑", "laptopcomputer", "电脑整机功率", systemValue),
-            ("电池", "battery.75", "电池净功率，正值为充电，负值为放电", batteryValue),
+        let columns: [(NSImageView, String, String?, NSTextField)] = [
+            (inputIcon, "powerplug", nil, inputValue),
+            (NSImageView(), "laptopcomputer", "电脑整机功率", systemValue),
+            (NSImageView(), "battery.75", "电池净功率，正值为充电，负值为放电", batteryValue),
         ]
         let width = bounds.width / CGFloat(columns.count)
         for (index, column) in columns.enumerated() {
-            let (name, symbol, hint, value) = column
+            let (icon, symbol, hint, value) = column
             let center = (width * (CGFloat(index) + 0.5)).rounded()
-            if index > 0 {
-                let rule = NSBox(frame: NSRect(x: (width * CGFloat(index)).rounded(), y: 37, width: 1, height: 32))
-                rule.boxType = .separator
-                addSubview(rule)
-            }
-
-            let icon = NSImageView(frame: NSRect(x: center - 20, y: 37, width: 14, height: 14))
-            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            icon.contentTintColor = .secondaryLabelColor
+            icon.frame = NSRect(x: center - 10, y: 43, width: 20, height: 16)
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+            icon.contentTintColor = NanoStyle.secondary
             icon.imageScaling = .scaleProportionallyUpOrDown
-            let title = NSTextField(labelWithString: name)
-            title.font = .systemFont(ofSize: 11)
-            title.textColor = .secondaryLabelColor
-            title.frame = NSRect(x: center - 5, y: 36, width: 28, height: 16)
             value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            value.textColor = NanoStyle.ink
             value.alignment = .center
-            value.frame = NSRect(x: center - 36, y: 53, width: 72, height: 17)
-            for view in [icon, title, value] as [NSView] {
+            value.frame = NSRect(x: center - width / 2 + 2, y: 63, width: width - 4, height: 17)
+            for view in [icon, value] as [NSView] {
                 view.toolTip = hint
                 addSubview(view)
             }
@@ -454,33 +484,73 @@ final class BatterySummaryView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    private func reading(_ number: String?, in field: NSTextField, rating: Int? = nil) {
+        // Only the measured value gets emphasis. A rating on its own must
+        // never look like a live measurement.
+        let detail = rating.map { " / \($0) W" } ?? (number == nil ? "" : " W")
+        let text = (number ?? "—") + detail
+        guard field.stringValue != text else { return }
+        let value = NSMutableAttributedString(string: text, attributes: [
+            .foregroundColor: NanoStyle.ink,
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+        ])
+        if !detail.isEmpty {
+            let length = detail.utf16.count
+            value.addAttributes([.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+                                 .foregroundColor: NanoStyle.secondary],
+                                range: NSRange(location: value.length - length, length: length))
+        }
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        value.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: value.length))
+        field.attributedStringValue = value
+    }
+
     func update(with snapshot: BatterySnapshot?, chargeLimit: Int? = nil) {
-        gauge.percentage = snapshot?.percentage ?? 0
-        gauge.isCharging = snapshot?.isCharging ?? false
-        percentageLabel.stringValue = snapshot.map { "\($0.percentage)%" } ?? "—"
+        let mark = BatteryMark(snapshot?.percentage, charging: snapshot?.isCharging == true,
+                               plugged: snapshot?.isOnACPower == true)
+        gauge.mark = mark
+        percentageLabel.stringValue = mark.text
         let estimate = snapshot.map {
             BatteryTextFormatter.estimate(for: $0, chargeLimit: chargeLimit)
         } ?? "正在读取电池…"
-        let left = percentageLabel.frame.minX + percentageLabel.intrinsicContentSize.width + 7
-        estimateLabel.frame = NSRect(x: left, y: 8, width: bounds.width - left - 5, height: 18)
-        let normalFont = NSFont.systemFont(ofSize: 12)
-        let textWidth = (estimate as NSString).size(withAttributes: [.font: normalFont]).width
-        estimateLabel.font = textWidth + 5 > estimateLabel.frame.width ? .systemFont(ofSize: 11) : normalFont
-        estimateLabel.stringValue = estimate
-        estimateLabel.toolTip = estimate
+        percentageLabel.frame.size.width = ceil(percentageLabel.intrinsicContentSize.width)
+        let left = percentageLabel.frame.maxX + 10
+        clock.frame = NSRect(x: left, y: 9, width: 13, height: 13)
+        estimateLabel.frame = NSRect(x: left + 16, y: 7, width: 73, height: 18)
+        let time = snapshot.flatMap { BatteryTextFormatter.timeLabel(for: $0, chargeLimit: chargeLimit) }
+        clock.isHidden = time == nil
+        estimateLabel.stringValue = time ?? ""
+        estimateLabel.isHidden = time == nil
+        for view in [gauge, percentageLabel, clock, estimateLabel] as [NSView] where view.toolTip != estimate {
+            view.toolTip = estimate
+        }
 
-        adapterValue.stringValue = snapshot?.adapterCapacityWatts.map { "\($0) W" }
-            ?? (snapshot?.isOnACPower == false ? "未连接" : "—")
-        inputValue.stringValue = BatteryTextFormatter.watts(snapshot?.externalInputWatts)
-        systemValue.stringValue = BatteryTextFormatter.watts(snapshot?.systemLoadWatts)
-        let watts = snapshot?.batteryWatts
-        let prefix = (watts ?? 0) >= 0.05 ? "+" : ""
-        batteryValue.stringValue = prefix + BatteryTextFormatter.watts(watts)
+        // The adapter and the SMC can still report the last sample after unplugging.
+        let external = snapshot.flatMap { $0.isOnACPower ? $0 : nil }
+        let rating = external?.adapterCapacityWatts.flatMap { $0 > 0 ? $0 : nil }
+        let input = BatteryTextFormatter.wattNumber(external?.externalInputWatts)
+        let unplugged = snapshot?.isOnACPower == false
+        let hint: String
+        if unplugged {
+            hint = "电源未连接"
+        } else if rating == nil {
+            hint = "实时输入功率，适配器额定功率未知"
+        } else {
+            hint = "实时输入功率 / 适配器额定功率"
+        }
+        if inputValue.toolTip != hint {
+            inputValue.toolTip = hint
+            inputIcon.toolTip = hint
+        }
+        reading(input, in: inputValue, rating: rating)
+        reading(BatteryTextFormatter.wattNumber(snapshot?.systemLoadWatts), in: systemValue)
+        reading(BatteryTextFormatter.wattNumber(snapshot?.batteryWatts, signed: true), in: batteryValue)
         setAccessibilityLabel([
             "电池 \(percentageLabel.stringValue)",
-            estimateLabel.stringValue,
-            "电源适配器 \(adapterValue.stringValue)",
-            "实时输入 \(inputValue.stringValue)",
+            estimate,
+            "实时输入 " + (input.map { "\($0) W" } ?? "—"),
+            unplugged ? hint : "适配器额定功率 " + (rating.map { "\($0) W" } ?? "—"),
             "电脑 \(systemValue.stringValue)",
             "电池净功率 \(batteryValue.stringValue)",
         ].joined(separator: "，"))

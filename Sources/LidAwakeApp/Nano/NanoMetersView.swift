@@ -2,14 +2,18 @@ import AppKit
 
 /// One lightweight native menu row. Network history advances with the sampler,
 /// never with redraws or a separate animation clock.
-final class NanoMetersView: NSView {
-    private static let size = NSSize(width: 294, height: 136)
+final class NanoMetersView: NSView, NSViewToolTipOwner {
+    private static let size = NSSize(width: NanoDashboard.contentWidth, height: 154)
+    private static let dialHeight: CGFloat = 87
+    private static let networkHeight: CGFloat = 32
     override var intrinsicContentSize: NSSize { Self.size }
     override var isFlipped: Bool { true }
 
     private var snapshot = NanoSnapshot()
     private var power = ChipPower()
     private var systemWatts: Double?
+    // MacBooks already show the same whole-system measurement above.
+    var showsTotal = true { didSet { needsDisplay = true } }
     private static let sampleCount = 24
     private var history: [NetworkThroughput] = []
 
@@ -18,6 +22,16 @@ final class NanoMetersView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel("系统负载、功率与网速")
+        let width = bounds.width / 3
+        for index in 0..<3 {
+            addToolTip(NSRect(x: CGFloat(index) * width, y: 0, width: width, height: Self.dialHeight),
+                       owner: self, userData: nil)
+        }
+        let networkY = bounds.height - Self.networkHeight
+        addToolTip(NSRect(x: 0, y: Self.dialHeight, width: bounds.width, height: networkY - Self.dialHeight),
+                   owner: self, userData: nil)
+        addToolTip(NSRect(x: 0, y: networkY, width: bounds.width, height: Self.networkHeight),
+                   owner: self, userData: nil)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -52,33 +66,37 @@ final class NanoMetersView: NSView {
         return String(Int(value.rounded()))
     }
 
-    override func accessibilityValue() -> Any? {
+    private var readings: [String] {
         func usage(_ value: Double?) -> String {
             let number = percentage(value)
             return number == "—" ? number : number + "%"
         }
         return [
             "CPU \(usage(snapshot.cpu))，\(watts(power.cpu))",
-            "\(memoryLabel)，\(usage(snapshot.memory?.percentage))，\(watts(power.memory))",
+            "\(memoryLabel)，\(usage(snapshot.memory?.percentage))，\(watts(power.memory))"
+                + (snapshot.memory.map { "，内存压力" + $0.pressure.title } ?? ""),
             "GPU \(usage(snapshot.gpu))，\(watts(power.gpu))",
             "ANE \(watts(power.ane))，系统总计 \(watts(systemWatts))",
             "下载 \(snapshot.network?.formattedIn ?? "—")，上传 \(snapshot.network?.formattedOut ?? "—")",
-        ].joined(separator: "。")
+        ]
+    }
+
+    override func accessibilityValue() -> Any? { readings.joined(separator: "。") }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+              userData: UnsafeMutableRawPointer?) -> String {
+        if point.y < Self.dialHeight { return readings[min(2, max(0, Int(point.x / (bounds.width / 3))))] }
+        if point.y < bounds.height - Self.networkHeight { return readings[3] }
+        return readings[4]
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        func tint(_ day: Int, _ night: Int) -> NSColor {
-            let rgb = dark ? night : day
-            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255,
-                           green: CGFloat((rgb >> 8) & 255) / 255,
-                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
-        }
-        let cpu = tint(0x008767, 0x52e3b1), memory = tint(0x1071c7, 0x83caff)
-        let gpu = tint(0x8e63cb, 0xc1a0fd), ane = tint(0xbf660e, 0xffc082)
+        let cpu = NanoStyle.cpu, memory = NanoStyle.memory
+        let gpu = NanoStyle.gpu, ane = NanoStyle.ane
         dial("CPU", x: bounds.width / 6, usage: snapshot.cpu, power: power.cpu, color: cpu)
-        dial(memoryLabel, x: bounds.midX, usage: snapshot.memory?.percentage, power: power.memory, color: memory)
+        dial("RAM", x: bounds.midX, usage: snapshot.memory?.percentage, power: power.memory,
+             color: (snapshot.memory?.pressure ?? .unknown).color)
         dial("GPU", x: bounds.width * 5 / 6, usage: snapshot.gpu, power: power.gpu, color: gpu)
         drawPower(components: [(power.cpu, cpu), (power.memory, memory), (power.gpu, gpu), (power.ane, ane)],
                   aneColor: ane)
@@ -87,7 +105,7 @@ final class NanoMetersView: NSView {
     }
 
     private func text(_ title: String, _ size: CGFloat, _ weight: NSFont.Weight = .medium,
-                      _ color: NSColor = .labelColor) -> NSAttributedString {
+                      _ color: NSColor = NanoStyle.ink) -> NSAttributedString {
         NSAttributedString(string: title, attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight),
             .foregroundColor: color,
@@ -101,62 +119,53 @@ final class NanoMetersView: NSView {
 
     private func dial(_ name: String, x: CGFloat, usage: Double?, power: Double?, color: NSColor) {
         let origin = NSPoint(x: x, y: 36)
-        let ticks = NSBezierPath()
-        for i in 0...32 {
-            let angle = (139 + 262 * CGFloat(i) / 32) * .pi / 180
-            func point(_ radius: CGFloat) -> NSPoint {
-                NSPoint(x: origin.x + radius * cos(angle), y: origin.y + radius * sin(angle))
-            }
-            ticks.move(to: point(30))
-            ticks.line(to: point(i.isMultiple(of: 4) ? 33 : 31.5))
-        }
-        NSColor.labelColor.withAlphaComponent(0.19).setStroke()
-        ticks.stroke()
-
         func arc(_ fraction: CGFloat, _ tint: NSColor) {
             let path = NSBezierPath()
-            path.appendArc(withCenter: origin, radius: 25, startAngle: 139, endAngle: 139 + fraction * 262)
+            path.appendArc(withCenter: origin, radius: 26, startAngle: 138, endAngle: 138 + fraction * 264)
             path.lineCapStyle = .round
-            path.lineWidth = 4.75
+            path.lineWidth = 3.5
             tint.setStroke()
             path.stroke()
         }
-        arc(1, .labelColor.withAlphaComponent(0.12))
+        arc(1, NanoStyle.track)
         let number = percentage(usage)
         let value = NSMutableAttributedString(attributedString: text(number, number.count == 3 ? 14 : 17, .semibold))
         if let usage, number != "—" {
             if usage > 0 { arc(usage / 100, color) }
-            value.append(text("%", 10, .medium, .secondaryLabelColor))
+            value.append(text("%", 10, .medium, NanoStyle.secondary))
         }
-        center(value, x, 29)
+        center(value, x, origin.y)
+        let caption = NSMutableAttributedString(attributedString: text(name, 10.5, .medium, NanoStyle.secondary))
         let powerText = watts(power, compact: true)
-        center(text(powerText, powerText.count >= 6 ? 9.25 : 10.5, .medium,
-                    powerText == "—" ? .secondaryLabelColor : color), x, 46)
-        center(text(name, name.count > 15 ? 10 : 11, .medium, .secondaryLabelColor), x, 66)
+        if powerText != "—" { caption.append(text("  " + powerText, 11, .medium)) }
+        center(caption, x, 70)
     }
 
     private func drawPower(components: [(Double?, NSColor)], aneColor: NSColor) {
-        let y = bounds.height - 44
+        let y = bounds.height - 51
         aneColor.setFill()
         NSBezierPath(ovalIn: NSRect(x: 7, y: y - 3, width: 6, height: 6)).fill()
         func item(_ label: String, _ value: Double?) -> NSAttributedString {
-            let string = NSMutableAttributedString(attributedString: text(label + " ", 11, .medium, .secondaryLabelColor))
+            let string = NSMutableAttributedString(attributedString: text(label + " ", 11, .medium, NanoStyle.secondary))
             string.append(text(watts(value), 12))
             return string
         }
         let left = item("ANE", power.ane)
-        let right = item("系统总计", systemWatts)
         let start = 18 + left.size().width + 10
-        let end = bounds.width - 7 - right.size().width - 10
+        var end = bounds.width - 7
         center(left, 18 + left.size().width / 2, y)
-        center(right, bounds.width - 7 - right.size().width / 2, y)
+        if showsTotal {
+            let right = item("Σ", systemWatts)
+            center(right, end - right.size().width / 2, y)
+            end -= right.size().width + 10
+        }
         guard end > start else { return }
 
-        let frame = NSRect(x: start, y: y - 2.5, width: end - start, height: 5)
+        let frame = NSRect(x: start, y: y - 2, width: end - start, height: 4)
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(roundedRect: frame, xRadius: 2.5, yRadius: 2.5).addClip()
-        NSColor.labelColor.withAlphaComponent(0.13).setFill()
+        NanoStyle.track.setFill()
         frame.fill()
         // Independent readings can briefly exceed the total. Don't imply a
         // power share if samples are inconsistent, or invent missing readings.
@@ -175,13 +184,13 @@ final class NanoMetersView: NSView {
 
     private func rate(_ arrow: String, _ formatted: String?, _ field: KeyPath<NetworkThroughput, UInt64>,
                       x: CGFloat, color: NSColor) {
-        let y = bounds.height - 14
+        let y = bounds.height - Self.networkHeight / 2
         let parts = (formatted ?? "—").split(separator: " ")
-        let label = NSMutableAttributedString(attributedString: text(arrow + " ", 15, .bold, color))
-        label.append(text(String(parts[0]), 13, .semibold))
-        if parts.count == 2 { label.append(text(" " + parts[1], 10, .regular, .secondaryLabelColor)) }
+        let label = NSMutableAttributedString(attributedString: text(arrow + " ", 14, .medium, color))
+        label.append(text(String(parts[0]), 12.5, .medium))
+        if parts.count == 2 { label.append(text(" " + parts[1], 10, .regular, NanoStyle.secondary)) }
         center(label, x + label.size().width / 2, y)
-        let width = min(60, bounds.width / 2 - 16 - label.size().width - 5)
+        let width = min(58, bounds.width / 2 - 18 - label.size().width - 7)
         guard width > 0, let peak = history.map({ $0[keyPath: field] }).max() else { return }
         let end = x + bounds.width / 2 - 18
         let step = width / CGFloat(Self.sampleCount - 1)
@@ -199,14 +208,14 @@ final class NanoMetersView: NSView {
             area.line(to: NSPoint(x: end, y: y + 12))
             area.line(to: NSPoint(x: first, y: y + 12))
             area.close()
-            NSGradient(starting: color.withAlphaComponent(0.35), ending: color.withAlphaComponent(0.01))?
+            NSGradient(starting: color.withAlphaComponent(0.14), ending: color.withAlphaComponent(0.01))?
                 .draw(in: area, angle: 90)
             line.lineJoinStyle = .round
-            line.lineWidth = 1.5
+            line.lineWidth = 1.25
             color.setStroke()
             line.stroke()
         }
         color.setFill()
-        NSBezierPath(ovalIn: NSRect(x: last.x - 1.8, y: last.y - 1.8, width: 3.6, height: 3.6)).fill()
+        NSBezierPath(ovalIn: NSRect(x: last.x - 1.5, y: last.y - 1.5, width: 3, height: 3)).fill()
     }
 }

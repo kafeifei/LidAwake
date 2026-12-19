@@ -69,18 +69,61 @@ final class ChargeLimitControllerTests: XCTestCase {
         XCTAssertTrue(panel.session.superview === panel)
         XCTAssertTrue(panel.subviews.allSatisfy { panel.bounds.contains($0.frame) })
         XCTAssertLessThan(limit.frame.maxY, volume.frame.minY)
-        let picker = try XCTUnwrap(limit.subviews.compactMap { $0 as? NSSegmentedControl }.first)
+        let picker = try XCTUnwrap(limit.subviews.compactMap { $0 as? NSButton }.first)
+        var opened: NSMenu?
+        limit.onShowMenu = { menu, sender in
+            XCTAssertTrue(sender === picker)
+            opened = menu
+        }
         var changed: [Int] = []
         limit.onLimitChanged = { changed.append($0) }
-        XCTAssertEqual(picker.selectedSegment, 0)
-        picker.selectedSegment = 2
+        XCTAssertEqual(picker.title, "上限 80%")
         XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        let menu = try XCTUnwrap(opened)
+        XCTAssertEqual(menu.items.dropFirst().map(\.tag), [80, 85, 90, 95, 100])
+        XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.tag), [80])
+        menu.performActionForItem(at: menu.indexOfItem(withTag: 80))
+        XCTAssertEqual(changed, [])
+        menu.performActionForItem(at: menu.indexOfItem(withTag: 90))
+        XCTAssertEqual(picker.title, "上限 90%")
         XCTAssertEqual(changed, [90])
         TestChargeLimitClient.failingOperation = .set
-        picker.selectedSegment = 4
+        menu.performActionForItem(at: menu.indexOfItem(withTag: 100))
+        XCTAssertTrue(picker.title.contains("90%"))
+        XCTAssertTrue(picker.toolTip?.contains("设置失败") == true)
         XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
-        XCTAssertEqual(picker.selectedSegment, 2)
+        XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.tag), [90])
         XCTAssertEqual(changed, [90])
+        TestChargeLimitClient.failingOperation = .current
+        limit.refresh()
+        XCTAssertFalse(picker.isEnabled)
+        XCTAssertEqual(picker.title, "读取失败")
+        XCTAssertEqual(changed, [90])
+        TestChargeLimitClient.failingOperation = nil
+        limit.refresh()
+        XCTAssertTrue(picker.isEnabled)
+        XCTAssertEqual(picker.title, "上限 90%")
+    }
+
+    @MainActor
+    func testLimitMenuKeepsRoomForLongestTimeAndThreeDigits() async throws {
+        _ = NSApplication.shared
+        let controller = try XCTUnwrap(ChargeLimitController(clientClass: TestChargeLimitClient.self))
+        try controller.setLimit(100)
+        let limit = ChargeLimitView(controller: controller, limits: try controller.availableLimits())
+        let battery = BatterySummaryView()
+        let dashboard = NanoDashboard(battery: battery, limit: limit, volume: ADI2VolumeView())
+        battery.update(with: BatterySnapshot(
+            percentage: 100, isCharging: false, isCharged: true, isOnACPower: false,
+            timeToEmptyMinutes: 779, timeToFullMinutes: nil, adapterCapacityWatts: nil,
+            systemLoadWatts: 130.5, externalInputWatts: nil, batteryWatts: -130.5
+        ), chargeLimit: 100)
+        let picker = try XCTUnwrap(limit.subviews.compactMap { $0 as? NSButton }.first)
+        XCTAssertEqual(picker.title, "上限 100%")
+        XCTAssertTrue(dashboard.bounds.contains(limit.frame))
+        for item in battery.subviews where !item.isHidden {
+            XCTAssertFalse(battery.convert(item.frame, to: dashboard).intersects(limit.frame))
+        }
     }
 
     func testUnavailableLimitsErrorSurvivesAutoreleasePool() throws {

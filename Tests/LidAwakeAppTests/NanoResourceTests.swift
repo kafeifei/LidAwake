@@ -40,6 +40,20 @@ final class NanoResourceTests: XCTestCase {
         XCTAssertEqual(usage.totalGB, 16)
     }
 
+    func testMemoryPressureUsesSystemLevelIndependentlyOfBytesUsed() {
+        XCTAssertEqual(MemoryPressure(level: 1), .normal)
+        XCTAssertEqual(MemoryPressure(level: 2), .warning)
+        XCTAssertEqual(MemoryPressure(level: 4), .critical)
+        for invalid: UInt32 in [0, 3, 5, .max] {
+            XCTAssertEqual(MemoryPressure(level: invalid), .unknown)
+        }
+        for pressure: MemoryPressure in [.normal, .warning, .critical, .unknown] {
+            let memory = MemoryStats(totalBytes: 500, usedBytes: 465, pressure: pressure)
+            XCTAssertEqual(memory.percentage, 93)
+            XCTAssertEqual(memory.pressure, pressure)
+        }
+    }
+
     func testGPUHandlesAlternateCountersAndDistinguishesIdleFromUnavailable() {
         XCTAssertEqual(GPUMonitor.utilization(in: ["Device Utilization %": 0]), 0)
         XCTAssertEqual(GPUMonitor.utilization(in: ["GPU Activity(%)": 85.5]), 85.5)

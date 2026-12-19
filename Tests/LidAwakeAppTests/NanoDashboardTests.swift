@@ -44,6 +44,9 @@ final class NanoDashboardTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let nano = NanoController(defaults: defaults)
         let menu = nano.displayMenu()
+        for name in ["迷你柱条", "三合一圆环"] {
+            XCTAssertNotNil(menu.item(withTitle: name)?.image)
+        }
         XCTAssertEqual(NanoMetric.load(from: defaults), Set(NanoMetric.allCases))
         for metric in NanoMetric.allCases {
             let item = try XCTUnwrap(menu.item(withTitle: metric.title))
@@ -51,9 +54,10 @@ final class NanoDashboardTests: XCTestCase {
             menu.performActionForItem(at: menu.index(of: item))
         }
         XCTAssertEqual(NanoMetric.load(from: defaults), [])
-        menu.performActionForItem(at: menu.indexOfItem(withTitle: "紧凑圆环"))
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "三合一圆环"))
         let reloaded = NanoController(defaults: defaults)
-        XCTAssertEqual(reloaded.displayMenu().item(withTitle: "紧凑圆环")?.state, .on)
+        XCTAssertEqual(reloaded.displayMenu().item(withTitle: "三合一圆环")?.state, .on)
+        XCTAssertTrue(reloaded.displayMenu().item(withTitle: "三合一圆环")?.toolTip?.contains("压力") == true)
     }
 
     @MainActor
@@ -65,7 +69,8 @@ final class NanoDashboardTests: XCTestCase {
         for rings in [true, false] {
             let bar = NanoBar(metrics: Set(NanoMetric.allCases), snapshot: NanoSnapshot(), rings: rings)
             let image = try XCTUnwrap(bar.image(beside: icon, appearance: appearance))
-            XCTAssertEqual(image.size.width, rings ? 97 : 64)
+            // 32 pt readout + 9 pt gutter + one ring or three spaced bars.
+            XCTAssertEqual(image.size.width, rings ? 59 : 75)
             XCTAssertNotNil(image.tiffRepresentation)
         }
         for metrics in [true, false] {
@@ -73,6 +78,9 @@ final class NanoDashboardTests: XCTestCase {
             XCTAssertNotNil(badge?.tiffRepresentation)
         }
         let fallback = BatteryMenuBarIcon.desktop(hasMetrics: false, showsUpdateBadge: false, appearance: appearance)
+        let ringFallback = BatteryMenuBarIcon.desktop(hasMetrics: false, showsUpdateBadge: false,
+                                                      appearance: appearance, rings: true)
+        XCTAssertNotEqual(try XCTUnwrap(fallback?.tiffRepresentation), try XCTUnwrap(ringFallback?.tiffRepresentation))
         let emptyBar = NanoBar(metrics: [], snapshot: NanoSnapshot())
         XCTAssertNotNil(emptyBar.image(beside: fallback, appearance: appearance)?.tiffRepresentation)
     }
@@ -86,15 +94,20 @@ final class NanoDashboardTests: XCTestCase {
                                   network: NetworkThroughput(bytesInPerSec: .max, bytesOutPerSec: 0))
         let bar = NanoBar(metrics: all, snapshot: sample)
         XCTAssertEqual(bar.gauges.map(\.value), [29, 28, 100])
+        XCTAssertEqual(bar.gauges.map(\.metric), [.cpu, .memory, .gpu])
         XCTAssertEqual(NanoBar.shortRate(2_411_725), "2.3M")
         XCTAssertEqual(NanoBar.shortRate(.max), "16E")
         for plugged in [false, true] {
             let icon = BatteryMenuBarIcon.make(percentage: 100, isCharging: plugged, isOnACPower: plugged,
                                                showsUpdateBadge: true, appearance: appearance)
+            let ringIcon = BatteryMenuBarIcon.make(percentage: 100, isCharging: plugged, isOnACPower: plugged,
+                                                   rings: true, showsUpdateBadge: true, appearance: appearance)
             let mini = try XCTUnwrap(bar.image(beside: icon, appearance: appearance))
             let rings = try XCTUnwrap(NanoBar(metrics: all, snapshot: sample, rings: true)
-                .image(beside: icon, appearance: appearance))
-            XCTAssertLessThan(mini.size.width, rings.size.width)
+                .image(beside: ringIcon, appearance: appearance))
+            // The update badge uses seven extra points and never covers the power symbol.
+            XCTAssertEqual(mini.size.width, 88 + 7)
+            XCTAssertEqual(rings.size.width, 85 + 7)
             XCTAssertNotNil(mini.tiffRepresentation)
             XCTAssertNotNil(rings.tiffRepresentation)
             XCTAssertTrue(NanoBar(metrics: [], snapshot: sample).image(beside: icon, appearance: appearance) === icon)

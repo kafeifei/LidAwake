@@ -1,41 +1,40 @@
 import AppKit
 
-/// Keep the popover's height stable as devices connect and telemetry changes.
+/// Keep routine status changes within a single toolbar. Only errors need a message row.
 final class NanoDashboard: NSView {
+    static let contentWidth: CGFloat = 312
+    private static let inset: CGFloat = 16
     let meters = NanoMetersView()
     let policy = NSSwitch()
     let session = NSButton()
-    let status = NSTextField(labelWithString: "")
+    private let status = NSTextField(labelWithString: "")
+    private let stateIcon = NSImageView()
+    private let policyTitle = NSTextField(labelWithString: "")
+    private var normalHeight: CGFloat = 0
+    var statusDetail: String?
+    private(set) var sessionActive = false
     let display = NSButton()
     let more = NSButton()
-    private let indicator = NSTextField(labelWithString: "●")
     private var rules: [CGFloat] = []
 
     override var isFlipped: Bool { true }
 
     init(battery: BatterySummaryView?, limit: ChargeLimitView?, volume: ADI2VolumeView) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 316, height: 1))
-        var y: CGFloat = 10
+        let inset = Self.inset
+        let right = inset + Self.contentWidth
+        super.init(frame: NSRect(x: 0, y: 0, width: right + inset, height: 1))
+        var y: CGFloat = 14
         func place(_ view: NSView, _ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ height: CGFloat) {
             view.frame = NSRect(x: x, y: top, width: width, height: height)
             addSubview(view)
         }
         func append(_ view: NSView) {
-            place(view, 11, y, 294, view.frame.height)
+            place(view, inset, y, Self.contentWidth, view.frame.height)
             y += view.frame.height
         }
         func rule() {
-            rules.append(y + 8)
-            y += 17
-        }
-        func label(_ symbol: String, _ text: String) {
-            let icon = NSImageView()
-            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            icon.contentTintColor = .secondaryLabelColor
-            place(icon, 17, y + 5, 18, 18)
-            let label = NSTextField(labelWithString: text)
-            label.font = .systemFont(ofSize: 12.5)
-            place(label, 41, y + 5, 169, 18)
+            rules.append(y + 10)
+            y += 21
         }
         func iconButton(_ button: NSButton, _ symbol: String, _ title: String, _ x: CGFloat) {
             button.title = ""
@@ -44,68 +43,102 @@ final class NanoDashboard: NSView {
             button.imagePosition = .imageOnly
             button.toolTip = title
             button.setAccessibilityLabel(title)
-            button.contentTintColor = .secondaryLabelColor
-            place(button, x, y, 29, 24)
+            button.contentTintColor = NanoStyle.secondary
+            place(button, x, y, 29, 28)
         }
 
         if let battery {
+            let header = y
             append(battery)
-            if let limit { append(limit) }
+            // Keep the interactive limit picker outside the summary's
+            // single accessibility element so VoiceOver can still operate it.
+            if let limit { place(limit, right - limit.frame.width, header + 2, limit.frame.width, 28) }
             rule()
         }
         append(volume)
         rule()
+        meters.showsTotal = battery == nil
         append(meters)
         rule()
-        let policyTitle = battery == nil ? "阻止 Mac 自动休眠" : "插电时合盖保持运行"
-        label(battery == nil ? "moon" : "powerplug", policyTitle)
+        let policyAction = battery == nil ? "阻止 Mac 自动休眠" : "插电时合盖保持运行"
+        let symbol = battery == nil ? "moon.fill" : "powerplug.fill"
+        stateIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        stateIcon.imageScaling = .scaleProportionallyUpOrDown
+        stateIcon.setAccessibilityElement(false)
+        place(stateIcon, inset + 6, y + 5, 18, 18)
+        policyTitle.font = .systemFont(ofSize: 12, weight: .medium)
+        policyTitle.textColor = NanoStyle.ink
+        policyTitle.stringValue = battery == nil ? "防休眠" : "合盖运行"
+        policyTitle.setAccessibilityElement(false)
+        place(policyTitle, inset + 30, y + 5, 57, 18)
         policy.controlSize = .small
-        policy.setAccessibilityLabel(policyTitle)
+        policy.setAccessibilityLabel(policyAction)
+        policy.toolTip = policyAction
         policy.sizeToFit()
-        place(policy, 299 - policy.frame.width, y + (28 - policy.frame.height) / 2,
-              policy.frame.width, policy.frame.height)
-        y += 28
+        place(policy, inset + 91, y + (28 - policy.frame.height) / 2, policy.frame.width, policy.frame.height)
         if battery != nil {
-            label("timer", "电池下也保持运行")
             session.bezelStyle = .rounded
             session.controlSize = .small
-            session.title = "关闭"
-            session.font = .systemFont(ofSize: 11.5, weight: .medium)
-            session.imagePosition = .imageTrailing
-            session.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 9, weight: .medium))
-            session.setAccessibilityLabel("电池下也保持运行")
-            place(session, 203, y + 1, 100, 26)
-            y += 28
+            session.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            session.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+            session.setAccessibilityLabel("电池供电时保持运行的时长")
+            place(session, right - 151, y, 72, 28)
         }
-        rule()
-        indicator.font = .systemFont(ofSize: 9)
-        indicator.setAccessibilityElement(false)
-        place(indicator, 15, y + 6, 14, 14)
-        status.font = .systemFont(ofSize: 11.5)
-        status.textColor = .secondaryLabelColor
+        iconButton(display, "slider.horizontal.3", "菜单栏显示", right - 70)
+        iconButton(more, "ellipsis", "更多设置", right - 32)
+        if battery != nil { updateSession(minutes: nil) }
+        normalHeight = y + 40
+        status.font = .systemFont(ofSize: 11.5, weight: .medium)
+        status.textColor = NanoStyle.errorText
         status.lineBreakMode = .byTruncatingTail
-        place(status, 28, y + 4, 215, 17)
-        iconButton(display, "slider.horizontal.3", "菜单栏显示", 245)
-        iconButton(more, "ellipsis", "更多设置", 275)
-        setFrameSize(NSSize(width: 316, height: y + 34))
+        status.isHidden = true
+        place(status, inset + 6, normalHeight - 24, Self.contentWidth - 12, 17)
+        setFrameSize(NSSize(width: bounds.width, height: normalHeight))
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func showState(_ text: String, color: NSColor) {
-        if indicator.textColor != color { indicator.textColor = color }
-        if status.stringValue != text { status.stringValue = text }
+    func updateSession(minutes: Int?) {
+        sessionActive = minutes != nil
+        let title = minutes.map { $0 < 1 ? "<1m" : "\($0)m" } ?? ""
+        if session.title == title, session.toolTip != nil { return }
+        session.imagePosition = sessionActive ? .imageLeading : .imageOnly
+        session.isBordered = sessionActive
+        session.frame.size.width = sessionActive ? 72 : 29
+        session.frame.origin.x = display.frame.minX - (sessionActive ? 81 : 38)
+        session.title = title
+        session.contentTintColor = sessionActive ? NanoStyle.activeText : NanoStyle.secondary
+        let remaining = minutes.map { $0 < 1 ? "剩余不足 1 分钟" : "剩余 \($0) 分钟" } ?? "关闭"
+        session.toolTip = "电池供电时保持运行 · " + remaining
+        session.setAccessibilityValue(remaining)
+    }
+
+    func showState(_ text: String, color: NSColor, displayError: Bool = false) {
+        let detail = statusDetail.map { text + "\n" + $0 } ?? text
+        if stateIcon.contentTintColor != color { stateIcon.contentTintColor = color }
+        if stateIcon.toolTip != detail {
+            stateIcon.toolTip = detail
+            policyTitle.toolTip = detail
+            policy.setAccessibilityHelp(detail)
+        }
+        guard displayError || !status.isHidden else { return }
+        status.stringValue = displayError ? text : ""
+        if status.toolTip != detail { status.toolTip = detail }
+        status.isHidden = !displayError
+        let height = normalHeight + (displayError ? 22 : 0)
+        status.frame.origin.y = height - 24
+        if frame.height != height { setFrameSize(NSSize(width: frame.width, height: height)) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let top = dark ? NSColor(srgbRed: 0.16, green: 0.21, blue: 0.24, alpha: 0.96)
-                       : NSColor(srgbRed: 0.97, green: 0.985, blue: 0.99, alpha: 0.96)
-        let bottom = dark ? NSColor(srgbRed: 0.11, green: 0.14, blue: 0.18, alpha: 0.98)
-                          : NSColor(srgbRed: 0.91, green: 0.93, blue: 0.95, alpha: 0.98)
-        NSGradient(starting: top, ending: bottom)?.draw(in: bounds, angle: 76)
-        NSColor.labelColor.withAlphaComponent(0.13).setFill()
-        for y in rules { NSRect(x: 17, y: y, width: 282, height: 1).fill() }
+        let surface = dark ? NSColor(srgbRed: 0.15, green: 0.18, blue: 0.21, alpha: 0.98)
+                           : NSColor(srgbRed: 0.987, green: 0.991, blue: 0.997, alpha: 1)
+        surface.setFill()
+        bounds.fill()
+        let line = 1 / (window?.backingScaleFactor ?? 2)
+        NanoStyle.separator.setFill()
+        for y in rules { NSRect(x: Self.inset, y: y, width: Self.contentWidth, height: line).fill() }
     }
 }

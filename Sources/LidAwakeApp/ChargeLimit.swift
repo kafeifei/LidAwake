@@ -180,61 +180,84 @@ final class ChargeLimitController {
 
 final class ChargeLimitView: NSView {
     private let controller: ChargeLimitController
-    private let titleLabel = NSTextField(labelWithString: "充电上限")
+    private let picker = NSButton()
+    private let options = NSMenu(title: "充电上限")
     private let limits: [Int]
-    private let control: NSSegmentedControl
     private var lastConfirmedLimit: Int?
     var onLimitChanged: ((Int) -> Void)?
+    var onShowMenu: ((NSMenu, NSButton) -> Void)?
 
     init(controller: ChargeLimitController, limits: [Int]) {
         self.controller = controller
         self.limits = limits
-        control = NSSegmentedControl(labels: limits.map { "\($0)%" }, trackingMode: .selectOne,
-                                     target: nil, action: nil)
-        super.init(frame: NSRect(x: 0, y: 0, width: 294, height: 28))
-        titleLabel.font = .systemFont(ofSize: 12)
-        titleLabel.frame = NSRect(x: 5, y: 5, width: 71, height: 18)
-        addSubview(titleLabel)
-        control.controlSize = .small
-        control.font = .systemFont(ofSize: 11.5, weight: .medium)
-        control.segmentDistribution = .fillEqually
-        control.target = self
-        control.action = #selector(commitLimit)
-        control.setAccessibilityLabel("充电上限")
-        control.frame = NSRect(x: 79, y: 1, width: 212, height: 26)
-        addSubview(control)
+        super.init(frame: NSRect(x: 0, y: 0, width: 94, height: 28))
+        picker.frame = bounds
+        picker.isBordered = false
+        picker.contentTintColor = NanoStyle.secondary
+        picker.controlSize = .small
+        picker.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        picker.imagePosition = .imageTrailing
+        picker.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .medium))
+        picker.target = self
+        picker.action = #selector(showLimitMenu)
+        picker.setAccessibilityLabel("充电上限")
+        addSubview(picker)
+        options.addItem(withTitle: "充电上限", action: nil, keyEquivalent: "")
+        for limit in limits {
+            let item = options.addItem(withTitle: "\(limit)%", action: #selector(commitLimit(_:)), keyEquivalent: "")
+            item.tag = limit
+            item.target = self
+        }
         refresh()
     }
 
     required init?(coder: NSCoder) { nil }
 
+    private func display(_ value: Int) {
+        picker.title = "上限 \(value)%"
+        picker.setAccessibilityValue("\(value)%")
+        picker.toolTip = "充电上限 \(value)%，点击更改"
+        picker.isEnabled = true
+    }
+
     func refresh() {
         do {
             let value = try controller.currentLimit()
-            guard let index = limits.firstIndex(of: value) else { throw ChargeLimitControllerError.unavailable }
+            guard limits.contains(value) else { throw ChargeLimitControllerError.unavailable }
             lastConfirmedLimit = value
-            control.selectedSegment = index
-            control.isEnabled = true
-            control.toolTip = "Mac 将充电至 \(value)% 上限。"
-            titleLabel.stringValue = "充电上限"
+            display(value)
             onLimitChanged?(value)
         } catch {
-            control.isEnabled = false
-            control.toolTip = error.localizedDescription
-            titleLabel.stringValue = "读取失败"
+            picker.title = "读取失败"
+            picker.setAccessibilityValue("读取失败")
+            picker.isEnabled = false
+            picker.toolTip = error.localizedDescription
         }
     }
 
-    @objc private func commitLimit() {
-        guard limits.indices.contains(control.selectedSegment) else { return }
-        let requested = limits[control.selectedSegment]
+    @objc private func showLimitMenu() {
+        guard picker.isEnabled else { return }
+        for item in options.items where item.action != nil {
+            item.state = item.tag == lastConfirmedLimit ? .on : .off
+        }
+        onShowMenu?(options, picker)
+    }
+
+    @objc private func commitLimit(_ sender: NSMenuItem) {
+        let requested = sender.tag
+        guard picker.isEnabled, limits.contains(requested), let confirmed = lastConfirmedLimit else { return }
+        if requested == confirmed {
+            display(confirmed)
+            return
+        }
         do {
             try controller.setLimit(requested)
             refresh()
         } catch {
-            control.selectedSegment = lastConfirmedLimit.flatMap { limits.firstIndex(of: $0) } ?? -1
-            titleLabel.stringValue = "设置失败"
-            control.toolTip = error.localizedDescription
+            picker.title = "⚠ \(confirmed)%"
+            picker.setAccessibilityValue("设置失败，原上限 \(confirmed)%")
+            picker.toolTip = "充电上限设置失败 · " + error.localizedDescription
         }
     }
 }

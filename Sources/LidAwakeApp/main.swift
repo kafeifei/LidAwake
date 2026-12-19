@@ -76,7 +76,8 @@ private enum MenuState {
 
     var indicatorColor: NSColor {
         switch self {
-        case .awake, .batteryAwake: return .systemGreen
+        case .awake: return NanoStyle.cpu
+        case .batteryAwake: return NanoStyle.secondary
         case .normal, .disabled: return .secondaryLabelColor
         case .starting: return .systemYellow
         case .error: return .systemRed
@@ -210,6 +211,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private let summaryView = BatterySummaryView()
     private let nano = NanoController()
     private let popover = NSPopover()
+    private let dashboardDismissal = OutsideClickDismissal()
     private let moreMenu = NSMenu()
     private lazy var dashboard = NanoDashboard(battery: hasBattery ? summaryView : nil,
                                                limit: chargeLimitView, volume: adi2VolumeView)
@@ -336,6 +338,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dashboardDismissal.stop()
+        volumeHUD.dismiss()
         volumeKeyHold.reset()
         outputObserver = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -444,6 +448,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 self.chargeLimit = limit
                 self.summaryView.update(with: self.batterySnapshot, chargeLimit: limit)
             }
+            view.onShowMenu = { [weak self] menu, sender in self?.showMenu(menu, from: sender) }
             chargeLimitView = view
         }
         dashboard.policy.target = self
@@ -514,11 +519,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     @objc private func showDisplayMenu(_ sender: NSButton) {
-        nano.displayMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+        showMenu(nano.displayMenu(), from: sender)
     }
 
     @objc private func showMoreMenu(_ sender: NSButton) {
-        moreMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+        showMenu(moreMenu, from: sender)
+    }
+
+    private func showMenu(_ menu: NSMenu, from sender: NSButton) {
+        // A choice in the dashboard's own menus can be outside its bounds.
+        dashboardDismissal.stop()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+        watchDashboard()
+    }
+
+    private func watchDashboard() {
+        guard popover.isShown, let window = dashboard.window else { return }
+        dashboardDismissal.start(contains: { [weak window, weak button = statusItem.button] point in
+            if window?.frame.contains(point) == true { return true }
+            // Let the status item's own action toggle the popover exactly once.
+            guard let button, let anchor = button.window else { return false }
+            return anchor.convertToScreen(button.convert(button.bounds, to: nil)).contains(point)
+        }, dismiss: { [weak self] in self?.popover.performClose(nil) })
     }
 
     private func sampleNano(force: Bool = false) {
@@ -541,9 +563,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         menuIsOpen = popover.isShown
         button.highlight(menuIsOpen)
+        watchDashboard()
     }
 
     func popoverDidClose(_ notification: Notification) {
+        dashboardDismissal.stop()
         menuIsOpen = false
         statusItem.button?.highlight(false)
         installPendingUpdateIfIdle()
@@ -566,7 +590,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         guard !installer.isCurrentVersionInstalled(configurationPath: configurationPath) else {
             setupError = nil
             helperRetryMenuItem.isHidden = true
-            dashboard.status.toolTip = nil
+            dashboard.statusDetail = nil
             return
         }
         setupError = nil
@@ -579,7 +603,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 DispatchQueue.main.async {
                     self?.setupError = nil
                     self?.helperRetryMenuItem.isHidden = true
-                    self?.dashboard.status.toolTip = nil
+                    self?.dashboard.statusDetail = nil
                     self?.refreshStatus()
                 }
             } catch {
@@ -592,7 +616,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                     self.setupError = (state, error.localizedDescription)
                     self.helperRetryMenuItem.isHidden = false
                     self.helperRetryMenuItem.toolTip = error.localizedDescription
-                    self.dashboard.status.toolTip = error.localizedDescription
+                    self.dashboard.statusDetail = error.localizedDescription
                     self.setState(.error(state))
                 }
             }
@@ -614,7 +638,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         latestStatus = data.flatMap { try? decoder.decode(HelperStatus.self, from: $0) }
 
         if let setupError {
-            dashboard.status.toolTip = setupError.detail
+            dashboard.statusDetail = setupError.detail
             setState(.error(setupError.state))
             return
         }
@@ -642,7 +666,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         if hasBattery { updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil) }
 
         let sessionIsActive = status.batteryAwakeUntil != nil
-        dashboard.status.toolTip = status.batteryAwakeStopReason == .lowBattery && status.mode == .normal
+        dashboard.statusDetail = status.batteryAwakeStopReason == .lowBattery && status.mode == .normal
             ? "电量低于阈值，已停止电池保持运行"
             : nil
 
@@ -679,7 +703,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         case .normal, .disabled: text = hasBattery ? "合盖时睡眠" : "允许 Mac 自动休眠"
         default: text = state.text
         }
-        dashboard.showState(text, color: state.indicatorColor)
+        if case .error = state {
+            dashboard.showState(text, color: state.indicatorColor, displayError: true)
+        } else {
+            dashboard.showState(text, color: state.indicatorColor)
+        }
+        if popover.contentSize != dashboard.frame.size { popover.contentSize = dashboard.frame.size }
         updateStatusButton()
     }
 
@@ -786,9 +815,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func showSessionMenu(_ sender: NSButton) {
         let menu = NSMenu()
+        menu.addItem(withTitle: "电池供电时保持运行", action: nil, keyEquivalent: "")
         let stop = menu.addItem(withTitle: "关闭", action: #selector(stopBatteryAwakeSession), keyEquivalent: "")
         stop.target = self
-        stop.state = sender.title == "关闭" ? .on : .off
+        stop.state = dashboard.sessionActive ? .off : .on
         menu.addItem(.separator())
         for duration in BatteryAwakeDuration.allCases {
             let item = menu.addItem(withTitle: duration.title, action: #selector(startBatteryAwakeSession(_:)),
@@ -796,20 +826,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             item.target = self
             item.tag = duration.rawValue
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+        showMenu(menu, from: sender)
     }
 
     private func updateBatteryAwakeMenuItem(until: Date?) {
-        dashboard.session.title = until.map { remainingText(until: $0) } ?? "关闭"
+        dashboard.updateSession(minutes: until.map { remainingMinutes(until: $0) })
     }
 
     private func remainingMinutes(until: Date) -> Int {
         Int((until.timeIntervalSinceNow / 60).rounded(.up))
-    }
-
-    private func remainingText(until: Date) -> String {
-        let minutes = remainingMinutes(until: until)
-        return minutes < 1 ? "剩余不足 1 分钟" : "剩余 \(minutes) 分钟"
     }
 
     @objc private func statusTimerFired() {
@@ -910,7 +935,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
         default: return
         }
-        if screenAsleep || sessionInactive { volumeKeyHold.reset() }
+        if screenAsleep || sessionInactive {
+            volumeKeyHold.reset()
+            volumeHUD.dismiss()
+            popover.performClose(nil)
+        }
         refreshVolumeKeys()
     }
 

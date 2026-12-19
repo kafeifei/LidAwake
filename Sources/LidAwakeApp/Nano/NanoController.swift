@@ -63,8 +63,10 @@ final class NanoController: NSObject {
         previous = next
         let icon = hasBattery
             ? BatteryMenuBarIcon.make(percentage: next.percentage, isCharging: next.charging,
-                                      isOnACPower: next.plugged, showsUpdateBadge: badge, appearance: appearance)
-            : BatteryMenuBarIcon.desktop(hasMetrics: !metrics.isEmpty, showsUpdateBadge: badge, appearance: appearance)
+                                      isOnACPower: next.plugged, rings: bar.rings,
+                                      showsUpdateBadge: badge, appearance: appearance)
+            : BatteryMenuBarIcon.desktop(hasMetrics: !metrics.isEmpty, showsUpdateBadge: badge,
+                                         appearance: appearance, rings: rings)
         button.image = bar.image(beside: icon, appearance: appearance)
     }
 
@@ -78,10 +80,14 @@ final class NanoController: NSObject {
             item.state = metrics.contains(metric) ? .on : .off
         }
         menu.addItem(.separator())
-        for (index, title) in ["迷你柱条", "紧凑圆环"].enumerated() {
+        for (index, title) in ["迷你柱条", "三合一圆环"].enumerated() {
             let item = menu.addItem(withTitle: title, action: #selector(style(_:)), keyEquivalent: "")
             item.target = self
+            item.image = NSImage(systemSymbolName: NanoGauge(rings: index == 1).menuSymbol, accessibilityDescription: nil)
             item.tag = index
+            if index == 1 {
+                item.toolTip = "左侧 CPU，右侧 GPU。合计超过 100% 时两侧同比例压缩、加深。\n圆心高度表示内存用量，颜色表示内存压力。"
+            }
             item.state = (index == 1) == rings ? .on : .off
         }
         return menu

@@ -11,6 +11,19 @@ launch_agent_plist="$user_home/Library/LaunchAgents/com.kafeifei.LidAwake.menu.p
 launch_agent_label="com.kafeifei.LidAwake.menu"
 user_domain="gui/$(/usr/bin/id -u)"
 
+# Check the old app's designated requirement, not just its bundle ID.
+# A local ad-hoc build is normally identified by the hash of that build.
+check_installed_identity() {
+    local installed="$1" replacement="$2" requirement
+    [[ -d "$installed" ]] || return 0
+    requirement="$(/usr/bin/codesign -d -r - "$installed" 2>&1 | /usr/bin/sed -nE 's/^#? *designated => (.+)$/\1/p' || true)"
+    if [[ -z "$requirement" ]]; then
+        print -u2 "无法读取旧版签名。"
+    elif ! /usr/bin/codesign --verify -R="$requirement" "$replacement" >/dev/null 2>&1; then
+        print -u2 "lidawake 的签名与旧版不同。"
+    fi
+}
+
 stop_installed_app() {
     local attempt process_pid running_command still_running
     for process_pid in ${(@f)"$(/usr/bin/pgrep -x LidAwake 2>/dev/null || true)"}; do
@@ -26,13 +39,16 @@ stop_installed_app() {
         for process_pid in ${(@f)"$(/usr/bin/pgrep -x LidAwake 2>/dev/null || true)"}; do
             [[ -n "$process_pid" ]] || continue
             running_command="$(/bin/ps -ww -p "$process_pid" -o command= 2>/dev/null || true)"
-            [[ "$running_command" == "$destination_executable" ]] && still_running=true
+            # Let the user-level cleanup process finish restoring the three keys.
+            if [[ "$running_command" == "$destination_executable" || "$running_command" == "$destination_executable --cleanup-volume-mapping" ]]; then
+                still_running=true
+            fi
         done
         [[ "$still_running" == false ]] && return
         /bin/sleep 0.1
     done
 
-    print -u2 "LidAwake 仍在运行，请退出菜单栏应用后重试。"
+    print -u2 "lidawake 仍在运行，请退出菜单栏应用后重试。"
     exit 1
 }
 
@@ -48,6 +64,8 @@ if [[ ! -w "$destination_dir" ]]; then
 fi
 
 "$project_dir/Scripts/build-app.sh" release
+/usr/bin/codesign --verify --strict --deep "$source_app"
+check_installed_identity "$destination_app" "$source_app"
 
 /bin/launchctl bootout "$user_domain/$launch_agent_label" >/dev/null 2>&1 || true
 /bin/rm -f "$launch_agent_plist"

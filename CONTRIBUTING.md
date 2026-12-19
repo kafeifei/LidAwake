@@ -27,10 +27,10 @@ The simulated Mac is only as good as its model, so these are done on a real MacB
 | 1 | On AC, close the lid, wait 1 minute, unplug | Asleep within about 1 minute; the log shows `Software Sleep` or `Clamshell Sleep` on battery |
 | 2 | On battery, start a 30 minute battery session, close the lid | Stays awake until the session expires, then asleep within about 1 minute |
 | 3 | On AC, close the lid, leave for 10 minutes | Stays awake; no `Sleep` entry |
-| 4 | On battery, lid open, leave it idle past the system sleep timer | LidAwake never forces sleep: no `Software Sleep` entry while the lid is open |
+| 4 | On battery, lid open, leave it idle past the system sleep timer | lidawake never forces sleep: no `Software Sleep` entry while the lid is open |
 | 5 | On AC with no external display, close the lid | The built-in display sleeps within about 2 seconds (`Display is turned off`) |
 | 6 | On battery, close the lid, then plug in | The Mac wakes and keeps running; the display sleeps again within a few seconds |
-| 7 | Menu › 卸载 LidAwake…, cancel the administrator prompt | App, login item and helper are all still there and working |
+| 7 | Menu › 卸载 lidawake…, cancel the administrator prompt | App, login item and helper are all still there and working |
 | 8 | Install an update that bumps the helper version, cancel the administrator prompt | Menu says the old helper is still running and offers 重试安装后台服务… |
 
 Changes involving helper installation, administrator authorization, private APIs, or shell command construction require an explicit security explanation.

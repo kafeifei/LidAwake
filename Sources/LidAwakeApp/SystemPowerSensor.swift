@@ -54,8 +54,19 @@ final class SystemPowerSensor {
     private static let kernelSelector: UInt32 = 2
     private static let floatDataType = fourCharacterCode("flt ")
     private static let systemTotalKey = fourCharacterCode("PSTR")
+    private static let powerSupplyKey = fourCharacterCode("PD0R")
     private static let externalInputKey = fourCharacterCode("PDTR")
     private static let batteryRailKey = fourCharacterCode("PPBR")
+
+    // On the M5 Ultra Studio, PSTR and PDTR can both stay at zero. PD0R
+    // measures its internal PSU's DC output, after AC conversion losses.
+    // Never substitute this on notebooks, where input can charge a battery.
+    private static let hasStudioPowerSupply: Bool = {
+        var model = [CChar](repeating: 0, count: 64)
+        var length = model.count
+        guard sysctlbyname("hw.model", &model, &length, nil, 0) == 0 else { return false }
+        return String(cString: model) == "Mac17,15"
+    }()
 
     private let connection: io_connect_t
     private var keyInfoByKey: [UInt32: SMCKeyInfo] = [:]
@@ -95,7 +106,10 @@ final class SystemPowerSensor {
     }
 
     func readSystemWatts() -> Double? {
-        readWatts(key: Self.systemTotalKey)
+        if let total = readWatts(key: Self.systemTotalKey), total > 0 { return total }
+        guard Self.hasStudioPowerSupply,
+              let dc = readWatts(key: Self.powerSupplyKey), dc > 0 else { return nil }
+        return dc
     }
 
     func readExternalInputWatts() -> Double? {

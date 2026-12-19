@@ -181,113 +181,60 @@ final class ChargeLimitController {
 final class ChargeLimitView: NSView {
     private let controller: ChargeLimitController
     private let titleLabel = NSTextField(labelWithString: "充电上限")
-    private let descriptionLabel = NSTextField(labelWithString: "正在读取系统设置…")
-    private let slider = NSSlider(value: 100, minValue: 80, maxValue: 100, target: nil, action: nil)
-    private var valueLabels: [NSTextField] = []
+    private let limits: [Int]
+    private let control: NSSegmentedControl
     private var lastConfirmedLimit: Int?
     var onLimitChanged: ((Int) -> Void)?
 
-    override var isFlipped: Bool { true }
-
-    init(controller: ChargeLimitController) {
+    init(controller: ChargeLimitController, limits: [Int]) {
         self.controller = controller
-        super.init(frame: NSRect(x: 0, y: 0, width: 278, height: 68))
-
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        descriptionLabel.font = .systemFont(ofSize: 11, weight: .regular)
-        descriptionLabel.textColor = .secondaryLabelColor
-        descriptionLabel.lineBreakMode = .byWordWrapping
-        descriptionLabel.maximumNumberOfLines = 2
-        descriptionLabel.cell?.wraps = true
-        descriptionLabel.cell?.isScrollable = false
-
-        slider.target = self
-        slider.action = #selector(commitLimit)
-        slider.isContinuous = false
-        slider.allowsTickMarkValuesOnly = true
-        slider.numberOfTickMarks = 5
-        slider.tickMarkPosition = .below
-        slider.setAccessibilityLabel("充电上限")
-
+        self.limits = limits
+        control = NSSegmentedControl(labels: limits.map { "\($0)%" }, trackingMode: .selectOne,
+                                     target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: 294, height: 28))
+        titleLabel.font = .systemFont(ofSize: 12)
+        titleLabel.frame = NSRect(x: 5, y: 5, width: 71, height: 18)
         addSubview(titleLabel)
-        addSubview(descriptionLabel)
-        addSubview(slider)
-
-        for value in stride(from: 80, through: 100, by: 5) {
-            let label = NSTextField(labelWithString: "\(value)%")
-            label.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
-            label.textColor = .secondaryLabelColor
-            label.alignment = .center
-            valueLabels.append(label)
-            addSubview(label)
-        }
-
+        control.controlSize = .small
+        control.font = .systemFont(ofSize: 11.5, weight: .medium)
+        control.segmentDistribution = .fillEqually
+        control.target = self
+        control.action = #selector(commitLimit)
+        control.setAccessibilityLabel("充电上限")
+        control.frame = NSRect(x: 79, y: 1, width: 212, height: 26)
+        addSubview(control)
         refresh()
     }
 
-    required init?(coder: NSCoder) {
-        nil
-    }
-
-    override func layout() {
-        super.layout()
-        titleLabel.frame = NSRect(x: 14, y: 10, width: 84, height: 17)
-        descriptionLabel.frame = NSRect(x: 14, y: 29, width: 92, height: 28)
-        slider.frame = NSRect(x: 108, y: 8, width: 156, height: 28)
-
-        let labelWidth: CGFloat = 34
-        let knobWidth = (slider.cell as? NSSliderCell)?.knobThickness ?? 20
-        let tickStart = slider.frame.minX + knobWidth / 2
-        let tickWidth = slider.frame.width - knobWidth
-        for (index, label) in valueLabels.enumerated() {
-            let center = tickStart + tickWidth * CGFloat(index) / CGFloat(valueLabels.count - 1)
-            label.frame = NSRect(x: center - labelWidth / 2, y: 40, width: labelWidth, height: 13)
-        }
-    }
+    required init?(coder: NSCoder) { nil }
 
     func refresh() {
         do {
-            let limits = try controller.availableLimits()
-            guard limits == [80, 85, 90, 95, 100] else {
-                throw ChargeLimitControllerError.unavailable
-            }
-            let limit = try controller.currentLimit()
-            lastConfirmedLimit = limit
-            slider.doubleValue = Double(limit)
-            slider.isEnabled = true
-            updateDescription(limit: limit)
-            onLimitChanged?(limit)
+            let value = try controller.currentLimit()
+            guard let index = limits.firstIndex(of: value) else { throw ChargeLimitControllerError.unavailable }
+            lastConfirmedLimit = value
+            control.selectedSegment = index
+            control.isEnabled = true
+            control.toolTip = "Mac 将充电至 \(value)% 上限。"
+            titleLabel.stringValue = "充电上限"
+            onLimitChanged?(value)
         } catch {
-            slider.isEnabled = false
-            descriptionLabel.stringValue = error.localizedDescription
-            descriptionLabel.toolTip = error.localizedDescription
+            control.isEnabled = false
+            control.toolTip = error.localizedDescription
+            titleLabel.stringValue = "读取失败"
         }
     }
 
     @objc private func commitLimit() {
-        let requested = Int(slider.doubleValue.rounded() / 5) * 5
-        slider.isEnabled = false
-        descriptionLabel.stringValue = "正在设置为 \(requested)%…"
-
+        guard limits.indices.contains(control.selectedSegment) else { return }
+        let requested = limits[control.selectedSegment]
         do {
             try controller.setLimit(requested)
-            lastConfirmedLimit = requested
-            slider.doubleValue = Double(requested)
-            updateDescription(limit: requested)
-            onLimitChanged?(requested)
+            refresh()
         } catch {
-            if let lastConfirmedLimit {
-                slider.doubleValue = Double(lastConfirmedLimit)
-            }
-            descriptionLabel.stringValue = "设置失败"
-            descriptionLabel.toolTip = error.localizedDescription
+            control.selectedSegment = lastConfirmedLimit.flatMap { limits.firstIndex(of: $0) } ?? -1
+            titleLabel.stringValue = "设置失败"
+            control.toolTip = error.localizedDescription
         }
-        slider.isEnabled = true
-    }
-
-    private func updateDescription(limit: Int) {
-        descriptionLabel.stringValue = "Mac 将充电至 \(limit)% 上限。"
-        descriptionLabel.toolTip = descriptionLabel.stringValue
-        slider.setAccessibilityValue("\(limit)%")
     }
 }

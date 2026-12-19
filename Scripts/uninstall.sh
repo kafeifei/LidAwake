@@ -49,13 +49,13 @@ privileged_runner="${LIDAWAKE_PRIVILEGED_RUNNER:-/usr/bin/osascript}"
 if ! "$privileged_runner" "$script_directory/uninstall-privileged.applescript" "${privileged_arguments[@]}"; then
     if [[ "$login_item_unregistered" == true ]]; then
         "$app_executable" --register-login-item >/dev/null 2>&1 || \
-            print -u2 "警告：无法恢复系统登录项，请重新打开 LidAwake。"
+            print -u2 "警告：无法恢复系统登录项，请重新打开 lidawake。"
     fi
     print -u2 "未获得管理员授权，卸载已取消：后台服务和应用保持原状。"
     exit 1
 fi
 
-# 菜单里的“卸载 LidAwake…”会在应用仍在运行时启动本脚本，所以让它退出；
+# 菜单里的“卸载 lidawake…”会在应用仍在运行时启动本脚本，所以让它退出；
 # 应用本体此时可能已被特权步骤删除，因此只按进程的可执行路径匹配。
 for process_pid in ${(@f)"$(/usr/bin/pgrep -x LidAwake 2>/dev/null || true)"}; do
     [[ -n "$process_pid" ]] || continue
@@ -74,4 +74,4 @@ if [[ -d "$destination_app" ]]; then
     /bin/rm -rf "$destination_app"
 fi
 
-print "LidAwake 已卸载，并已恢复正常睡眠设置。"
+print "lidawake 已卸载，并已恢复正常睡眠设置。"

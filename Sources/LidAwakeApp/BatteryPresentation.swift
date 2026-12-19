@@ -254,65 +254,83 @@ enum BatteryTextFormatter {
 }
 
 enum BatteryMenuBarIcon {
-    private static let size = NSSize(width: 27, height: 18)
+    /// Metrics alone form the desktop button. Keep a small, clickable entry
+    /// when all four are disabled, and preserve Sparkle's update indicator.
+    static func desktop(hasMetrics: Bool, showsUpdateBadge: Bool, appearance: NSAppearance) -> NSImage? {
+        guard !hasMetrics || showsUpdateBadge else { return nil }
+        let width: CGFloat = hasMetrics ? 8 : 18
+        return NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
+            appearance.performAsCurrentDrawingAppearance {
+                if !hasMetrics {
+                    NSColor.labelColor.setFill()
+                    for x in [2, 7.5, 13] {
+                        NSBezierPath(ovalIn: NSRect(x: x, y: 7.5, width: 3, height: 3)).fill()
+                    }
+                }
+                if showsUpdateBadge { drawUpdateBadge(width: width) }
+            }
+            return true
+        }
+    }
 
-    // Geometry and state treatment adapted from Stats' MIT-licensed BatteryWidget.
-    // See THIRD_PARTY_NOTICES.md and https://github.com/exelban/stats.
-    /// Without a badge the icon stays a template image, so the menu bar tints it as before.
-    /// A red dot cannot survive that tinting, so the badged icon is drawn in the button's own
-    /// appearance instead; `appearance` is read by the caller on every refresh.
+    /// Keep the percentage legible even at very low charge. The adjacent
+    /// symbol distinguishes active charging from a connected idle adapter.
     static func make(
-        percentage: Int?,
-        isCharging: Bool,
-        isOnACPower: Bool,
-        showsUpdateBadge: Bool = false,
-        appearance: NSAppearance? = nil
+        percentage: Int?, isCharging: Bool, isOnACPower: Bool,
+        showsUpdateBadge: Bool = false, appearance: NSAppearance? = nil
     ) -> NSImage {
-        guard showsUpdateBadge else {
-            let image = NSImage(size: size, flipped: false) { _ in
-                drawBattery(
-                    percentage: percentage,
-                    isCharging: isCharging,
-                    isOnACPower: isOnACPower,
-                    tint: .black
-                )
-            }
-            image.isTemplate = true
-            return image
-        }
-
-        let image = NSImage(size: size, flipped: false) { _ in
-            var drawn = false
+        let width: CGFloat = isOnACPower ? 49 : 37
+        return NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
             let draw = {
-                drawn = drawBattery(
-                    percentage: percentage,
-                    isCharging: isCharging,
-                    isOnACPower: isOnACPower,
-                    tint: .labelColor
-                )
-                guard drawn else { return }
-                drawUpdateBadge()
+                let level = percentage.map { min(100, max(0, $0)) }
+                let box = NSRect(x: 0, y: 2, width: 33, height: 14)
+                let path = NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4)
+                let ink = NSColor.labelColor
+                let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let inverse: NSColor = dark ? .black : .white
+                ink.withAlphaComponent(0.68).setFill()
+                path.fill()
+                NSBezierPath(roundedRect: NSRect(x: 34, y: 7, width: 2, height: 4), xRadius: 1, yRadius: 1).fill()
+                let text = (level.map { "\($0)%" } ?? "—") as NSString
+                let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+                let size = text.size(withAttributes: [.font: font])
+                let origin = NSPoint(x: box.midX - size.width / 2, y: box.midY - size.height / 2)
+                text.draw(at: origin, withAttributes: [.font: font, .foregroundColor: inverse])
+                if let level {
+                    NSGraphicsContext.saveGraphicsState()
+                    path.addClip()
+                    NSRect(x: 0, y: 2, width: 33 * CGFloat(level) / 100, height: 14).clip()
+                    let fill = isCharging ? NSColor(srgbRed: 0.35, green: 0.89, blue: 0.69, alpha: 1)
+                        : level <= 10 ? .systemRed : ink
+                    fill.setFill()
+                    box.fill()
+                    let textInk: NSColor = isCharging || level <= 10 ? .black : inverse
+                    text.draw(at: origin, withAttributes: [.font: font, .foregroundColor: textInk])
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+                if isOnACPower {
+                    let rect = NSRect(x: 38, y: 2, width: 11, height: 14)
+                    let symbol = isCharging ? "bolt.fill" : "powerplug.fill"
+                    NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.draw(in: rect)
+                    ink.setFill()
+                    rect.fill(using: .sourceAtop)
+                }
+                if showsUpdateBadge { drawUpdateBadge(width: width) }
             }
-            if let appearance {
-                appearance.performAsCurrentDrawingAppearance(draw)
-            } else {
-                draw()
-            }
-            return drawn
+            if let appearance { appearance.performAsCurrentDrawingAppearance(draw) } else { draw() }
+            return true
         }
-        image.isTemplate = false
-        return image
     }
 
     /// A filled red dot in the top-right corner, with the artwork behind it cleared so the
     /// dot keeps a visible gap from the battery outline.
-    private static func drawUpdateBadge() {
+    private static func drawUpdateBadge(width: CGFloat) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let diameter: CGFloat = 6
         let inset: CGFloat = 0.5
         let badgeRect = NSRect(
-            x: size.width - diameter - inset,
-            y: size.height - diameter - inset,
+            x: width - diameter - inset,
+            y: 18 - diameter - inset,
             width: diameter,
             height: diameter
         )
@@ -326,371 +344,145 @@ enum BatteryMenuBarIcon {
         NSBezierPath(ovalIn: badgeRect).fill()
     }
 
-    private static func drawBattery(
-        percentage: Int?,
-        isCharging: Bool,
-        isOnACPower: Bool,
-        tint: NSColor
-    ) -> Bool {
-        guard let context = NSGraphicsContext.current?.cgContext else { return false }
-
-        let batterySize = NSSize(width: 22, height: 12)
-        let borderWidth: CGFloat = 1
-        let offset: CGFloat = 0.5
-        let batteryFrame = NSBezierPath(
-            roundedRect: NSRect(
-                x: borderWidth + offset,
-                y: ((18 - batterySize.height) / 2) + offset,
-                width: batterySize.width - borderWidth,
-                height: batterySize.height - borderWidth
-            ),
-            xRadius: 2,
-            yRadius: 2
-        )
-
-        tint.withAlphaComponent(0.5).setStroke()
-        batteryFrame.lineWidth = borderWidth
-        batteryFrame.stroke()
-
-        let terminalRect = NSRect(
-            x: batteryFrame.bounds.maxX + 1,
-            y: batteryFrame.bounds.midY - 2,
-            width: 2,
-            height: 4
-        )
-        let terminal = NSBezierPath()
-        terminal.move(to: terminalRect.origin)
-        terminal.line(to: NSPoint(x: terminalRect.maxX - 1, y: terminalRect.minY))
-        terminal.appendArc(
-            withCenter: NSPoint(x: terminalRect.maxX - 1, y: terminalRect.minY + 1),
-            radius: 1,
-            startAngle: -90,
-            endAngle: 0
-        )
-        terminal.line(to: NSPoint(x: terminalRect.maxX, y: terminalRect.maxY - 1))
-        terminal.appendArc(
-            withCenter: NSPoint(x: terminalRect.maxX - 1, y: terminalRect.maxY - 1),
-            radius: 1,
-            startAngle: 0,
-            endAngle: 90
-        )
-        terminal.line(to: NSPoint(x: terminalRect.minX, y: terminalRect.maxY))
-        terminal.close()
-        tint.withAlphaComponent(0.5).setFill()
-        terminal.fill()
-
-        if let percentage {
-            let clamped = min(max(percentage, 0), 100)
-            let fraction = CGFloat(clamped) / 100
-            let maxWidth: CGFloat = 18
-            let innerRect = NSRect(
-                x: batteryFrame.bounds.minX + 1.5,
-                y: batteryFrame.bounds.minY + 1.5,
-                width: max(1, maxWidth * fraction),
-                height: 8
-            )
-
-            if !isOnACPower {
-                let underlay = NSBezierPath(
-                    roundedRect: NSRect(
-                        x: innerRect.minX,
-                        y: innerRect.minY,
-                        width: maxWidth,
-                        height: innerRect.height
-                    ),
-                    xRadius: 1,
-                    yRadius: 1
-                )
-                tint.withAlphaComponent(0.5).setFill()
-                underlay.fill()
-            }
-
-            tint.setFill()
-            NSBezierPath(roundedRect: innerRect, xRadius: 1, yRadius: 1).fill()
-
-            if isOnACPower {
-                drawPowerState(
-                    in: context,
-                    center: NSPoint(x: batteryFrame.bounds.midX, y: batteryFrame.bounds.midY),
-                    charging: isCharging,
-                    tint: tint
-                )
-            } else {
-                drawPercentage(clamped, in: context, rect: NSRect(
-                    x: innerRect.minX,
-                    y: 4,
-                    width: maxWidth,
-                    height: 10
-                ))
-            }
-        } else {
-            drawUnknown(in: context, center: NSPoint(
-                x: batteryFrame.bounds.midX,
-                y: batteryFrame.bounds.midY
-            ), tint: tint)
-        }
-
-        return true
-    }
-
-    private static func drawPercentage(_ percentage: Int, in context: CGContext, rect: NSRect) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        let value = NSAttributedString(
-            string: String(percentage),
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 8, weight: .bold),
-                .foregroundColor: NSColor.black,
-                .paragraphStyle: paragraph,
-            ]
-        )
-        context.saveGState()
-        context.setBlendMode(.clear)
-        value.draw(in: rect)
-        context.restoreGState()
-    }
-
-    private static func drawUnknown(in context: CGContext, center: NSPoint, tint: NSColor) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        NSAttributedString(
-            string: "?",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: tint,
-                .paragraphStyle: paragraph,
-            ]
-        ).draw(in: NSRect(x: center.x - 4, y: center.y - 6, width: 8, height: 12))
-    }
-
-    private static func drawPowerState(
-        in context: CGContext,
-        center: NSPoint,
-        charging: Bool,
-        tint: NSColor
-    ) {
-        let points: [NSPoint]
-        if charging {
-            let min = NSPoint(x: center.x - 4.5, y: center.y - 9)
-            let max = NSPoint(x: center.x + 4.5, y: center.y + 9)
-            points = [
-                NSPoint(x: center.x - 3, y: min.y),
-                NSPoint(x: max.x, y: center.y + 1.5),
-                NSPoint(x: center.x + 1, y: center.y + 1.5),
-                NSPoint(x: center.x + 3, y: max.y),
-                NSPoint(x: min.x, y: center.y - 1.5),
-                NSPoint(x: center.x - 1, y: center.y - 1.5),
-            ]
-        } else {
-            let minY = center.y - 7
-            let maxY = center.y + 7
-            points = [
-                NSPoint(x: center.x - 1.5, y: minY + 0.5),
-                NSPoint(x: center.x + 1.5, y: minY + 0.5),
-                NSPoint(x: center.x + 1.5, y: center.y - 2.5),
-                NSPoint(x: center.x + 4, y: center.y + 0.5),
-                NSPoint(x: center.x + 4, y: center.y + 4.25),
-                NSPoint(x: center.x + 2.75, y: center.y + 4.25),
-                NSPoint(x: center.x + 2.75, y: maxY - 0.25),
-                NSPoint(x: center.x + 0.25, y: maxY - 0.25),
-                NSPoint(x: center.x + 0.25, y: center.y + 4.25),
-                NSPoint(x: center.x - 0.25, y: center.y + 4.25),
-                NSPoint(x: center.x - 0.25, y: maxY - 0.25),
-                NSPoint(x: center.x - 2.75, y: maxY - 0.25),
-                NSPoint(x: center.x - 2.75, y: center.y + 4.25),
-                NSPoint(x: center.x - 4, y: center.y + 4.25),
-                NSPoint(x: center.x - 4, y: center.y + 0.5),
-                NSPoint(x: center.x - 1.5, y: center.y - 2.5),
-            ]
-        }
-
-        guard let first = points.first else { return }
-        let path = NSBezierPath()
-        path.move(to: first)
-        for point in points.dropFirst() { path.line(to: point) }
-        path.close()
-
-        tint.setFill()
-        path.fill()
-
-        context.saveGState()
-        context.setBlendMode(.clear)
-        NSColor.black.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-        context.restoreGState()
-    }
 }
 
 private final class BatteryGaugeView: NSView {
-    var percentage = 0 { didSet { needsDisplay = true } }
-    var isCharging = false { didSet { needsDisplay = true } }
+    var percentage = 0 { didSet { if percentage != oldValue { needsDisplay = true } } }
+    var isCharging = false { didSet { if isCharging != oldValue { needsDisplay = true } } }
 
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+        let fraction = CGFloat(min(max(percentage, 0), 100)) / 100
+        let rect = NSRect(x: 0, y: 1, width: bounds.width - 4, height: bounds.height - 2)
+        let body = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        NSColor.labelColor.withAlphaComponent(0.17).setFill()
+        body.fill()
+        NSColor.secondaryLabelColor.setFill()
+        let terminal = NSRect(x: rect.maxX + 1.5, y: bounds.midY - 3, width: 2, height: 6)
+        NSBezierPath(roundedRect: terminal, xRadius: 1, yRadius: 1).fill()
 
-        let clamped = min(max(percentage, 0), 100)
-        let bodyRect = NSRect(x: 1, y: 3, width: bounds.width - 6, height: bounds.height - 6)
-        let body = NSBezierPath(roundedRect: bodyRect, xRadius: 4, yRadius: 4)
-        NSColor.tertiaryLabelColor.setStroke()
-        body.lineWidth = 1.5
-        body.stroke()
+        let mint = NSColor(srgbRed: 0.35, green: 0.88, blue: 0.69, alpha: 1)
+        let color: NSColor = isCharging ? mint : (percentage <= 10 ? .systemRed : .labelColor)
+        NSGraphicsContext.saveGraphicsState()
+        body.addClip()
+        color.setFill()
+        NSRect(x: 0, y: rect.minY, width: rect.width * fraction, height: rect.height).fill()
+        NSGraphicsContext.restoreGraphicsState()
 
-        let terminalRect = NSRect(x: bounds.width - 4, y: bounds.midY - 4, width: 3, height: 8)
-        NSBezierPath(roundedRect: terminalRect, xRadius: 1, yRadius: 1).fill()
-
-        let fillColor: NSColor
-        if clamped <= 10 {
-            fillColor = .systemRed
-        } else if isCharging {
-            fillColor = .systemGreen
-        } else {
-            fillColor = .labelColor
-        }
-        fillColor.setFill()
-        let inner = bodyRect.insetBy(dx: 3, dy: 3)
-        let fillWidth = inner.width * CGFloat(clamped) / 100
-        if fillWidth > 0.5 {
-            NSBezierPath(
-                roundedRect: NSRect(x: inner.minX, y: inner.minY, width: fillWidth, height: inner.height),
-                xRadius: 2,
-                yRadius: 2
-            ).fill()
+        if isCharging {
+            let bolt = NSBezierPath()
+            bolt.move(to: NSPoint(x: 19, y: 0))
+            bolt.line(to: NSPoint(x: 11, y: 11))
+            bolt.line(to: NSPoint(x: 16, y: 11))
+            bolt.line(to: NSPoint(x: 15, y: 20))
+            bolt.line(to: NSPoint(x: 23, y: 8))
+            bolt.line(to: NSPoint(x: 18, y: 8))
+            bolt.close()
+            mint.setStroke()
+            bolt.lineWidth = 1
+            bolt.stroke()
+            NSColor(srgbRed: 0.07, green: 0.2, blue: 0.18, alpha: 1).setFill()
+            bolt.fill()
         }
     }
 }
 
 final class BatterySummaryView: NSView {
-    private let gauge = BatteryGaugeView(frame: .zero)
+    private static let size = NSSize(width: 294, height: 77)
+    private let gauge = BatteryGaugeView(frame: NSRect(x: 7, y: 6, width: 38, height: 20))
     private let percentageLabel = NSTextField(labelWithString: "—")
     private let estimateLabel = NSTextField(labelWithString: "正在读取电池…")
-    private let systemTitle = NSTextField(labelWithString: "电脑")
-    private let externalTitle = NSTextField(labelWithString: "电源")
-    private let batteryTitle = NSTextField(labelWithString: "电池")
+    private let adapterValue = NSTextField(labelWithString: "—")
+    private let inputValue = NSTextField(labelWithString: "—")
     private let systemValue = NSTextField(labelWithString: "—")
-    private let externalValue = NSTextField(labelWithString: "—")
     private let batteryValue = NSTextField(labelWithString: "—")
-    private let horizontalRule = NSBox()
-    private let firstVerticalRule = NSBox()
-    private let secondVerticalRule = NSBox()
 
     override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { Self.size }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 278, height: 116))
-
-        gauge.translatesAutoresizingMaskIntoConstraints = false
-        percentageLabel.translatesAutoresizingMaskIntoConstraints = false
-        estimateLabel.translatesAutoresizingMaskIntoConstraints = false
-        let metricLabels = [
-            systemTitle,
-            externalTitle,
-            batteryTitle,
-            systemValue,
-            externalValue,
-            batteryValue,
-        ]
-        for label in metricLabels {
-            label.translatesAutoresizingMaskIntoConstraints = false
-        }
-        for rule in [horizontalRule, firstVerticalRule, secondVerticalRule] {
-            rule.translatesAutoresizingMaskIntoConstraints = false
-            rule.boxType = .separator
-        }
-
-        percentageLabel.font = .systemFont(ofSize: 20, weight: .semibold)
-        estimateLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        super.init(frame: NSRect(origin: .zero, size: Self.size))
+        percentageLabel.font = .systemFont(ofSize: 21, weight: .semibold)
+        percentageLabel.frame = NSRect(x: 50, y: 2, width: 62, height: 28)
+        estimateLabel.font = .systemFont(ofSize: 12)
         estimateLabel.textColor = .secondaryLabelColor
+        estimateLabel.alignment = .right
         estimateLabel.lineBreakMode = .byTruncatingTail
-        for title in [systemTitle, externalTitle, batteryTitle] {
-            title.font = .systemFont(ofSize: 11, weight: .regular)
-            title.textColor = .secondaryLabelColor
-        }
-        for value in [systemValue, externalValue, batteryValue] {
-            value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        }
         addSubview(gauge)
         addSubview(percentageLabel)
         addSubview(estimateLabel)
-        for view in [horizontalRule, firstVerticalRule, secondVerticalRule] {
-            addSubview(view)
+
+        let columns = [
+            ("电源", "powerplug", "电源适配器额定功率", adapterValue),
+            ("输入", "arrow.down.to.line", "实时外部输入功率", inputValue),
+            ("电脑", "laptopcomputer", "电脑整机功率", systemValue),
+            ("电池", "battery.75", "电池净功率，正值为充电，负值为放电", batteryValue),
+        ]
+        let width = bounds.width / CGFloat(columns.count)
+        for (index, column) in columns.enumerated() {
+            let (name, symbol, hint, value) = column
+            let center = (width * (CGFloat(index) + 0.5)).rounded()
+            if index > 0 {
+                let rule = NSBox(frame: NSRect(x: (width * CGFloat(index)).rounded(), y: 37, width: 1, height: 32))
+                rule.boxType = .separator
+                addSubview(rule)
+            }
+
+            let icon = NSImageView(frame: NSRect(x: center - 20, y: 37, width: 14, height: 14))
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            icon.contentTintColor = .secondaryLabelColor
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            let title = NSTextField(labelWithString: name)
+            title.font = .systemFont(ofSize: 11)
+            title.textColor = .secondaryLabelColor
+            title.frame = NSRect(x: center - 5, y: 36, width: 28, height: 16)
+            value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            value.alignment = .center
+            value.frame = NSRect(x: center - 36, y: 53, width: 72, height: 17)
+            for view in [icon, title, value] as [NSView] {
+                view.toolTip = hint
+                addSubview(view)
+            }
         }
-        for label in metricLabels { addSubview(label) }
 
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 278),
-            heightAnchor.constraint(equalToConstant: 116),
-            gauge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            gauge.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            gauge.widthAnchor.constraint(equalToConstant: 42),
-            gauge.heightAnchor.constraint(equalToConstant: 24),
-            percentageLabel.leadingAnchor.constraint(equalTo: gauge.trailingAnchor, constant: 12),
-            percentageLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            percentageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            estimateLabel.leadingAnchor.constraint(equalTo: percentageLabel.leadingAnchor),
-            estimateLabel.topAnchor.constraint(equalTo: percentageLabel.bottomAnchor, constant: 1),
-            estimateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            horizontalRule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            horizontalRule.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            horizontalRule.topAnchor.constraint(equalTo: topAnchor, constant: 66),
-            horizontalRule.heightAnchor.constraint(equalToConstant: 1),
-            externalTitle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            externalTitle.topAnchor.constraint(equalTo: horizontalRule.bottomAnchor, constant: 8),
-            systemTitle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 104),
-            systemTitle.topAnchor.constraint(equalTo: externalTitle.topAnchor),
-            batteryTitle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 194),
-            batteryTitle.topAnchor.constraint(equalTo: externalTitle.topAnchor),
-            externalValue.leadingAnchor.constraint(equalTo: externalTitle.leadingAnchor),
-            externalValue.topAnchor.constraint(equalTo: externalTitle.bottomAnchor, constant: 2),
-            systemValue.leadingAnchor.constraint(equalTo: systemTitle.leadingAnchor),
-            systemValue.topAnchor.constraint(equalTo: systemTitle.bottomAnchor, constant: 2),
-            batteryValue.leadingAnchor.constraint(equalTo: batteryTitle.leadingAnchor),
-            batteryValue.topAnchor.constraint(equalTo: batteryTitle.bottomAnchor, constant: 2),
-            firstVerticalRule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 91),
-            firstVerticalRule.widthAnchor.constraint(equalToConstant: 1),
-            firstVerticalRule.topAnchor.constraint(equalTo: horizontalRule.bottomAnchor, constant: 8),
-            firstVerticalRule.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            secondVerticalRule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 181),
-            secondVerticalRule.widthAnchor.constraint(equalToConstant: 1),
-            secondVerticalRule.topAnchor.constraint(equalTo: firstVerticalRule.topAnchor),
-            secondVerticalRule.bottomAnchor.constraint(equalTo: firstVerticalRule.bottomAnchor),
-        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityChildren([])
+        update(with: nil)
     }
 
-    required init?(coder: NSCoder) {
-        nil
-    }
+    required init?(coder: NSCoder) { nil }
 
     func update(with snapshot: BatterySnapshot?, chargeLimit: Int? = nil) {
-        guard let snapshot else {
-            gauge.percentage = 0
-            gauge.isCharging = false
-            percentageLabel.stringValue = "—"
-            estimateLabel.stringValue = "正在读取电池…"
-            externalTitle.stringValue = "电源"
-            systemValue.stringValue = "—"
-            externalValue.stringValue = "—"
-            batteryValue.stringValue = "—"
-            return
-        }
+        gauge.percentage = snapshot?.percentage ?? 0
+        gauge.isCharging = snapshot?.isCharging ?? false
+        percentageLabel.stringValue = snapshot.map { "\($0.percentage)%" } ?? "—"
+        let estimate = snapshot.map {
+            BatteryTextFormatter.estimate(for: $0, chargeLimit: chargeLimit)
+        } ?? "正在读取电池…"
+        let left = percentageLabel.frame.minX + percentageLabel.intrinsicContentSize.width + 7
+        estimateLabel.frame = NSRect(x: left, y: 8, width: bounds.width - left - 5, height: 18)
+        let normalFont = NSFont.systemFont(ofSize: 12)
+        let textWidth = (estimate as NSString).size(withAttributes: [.font: normalFont]).width
+        estimateLabel.font = textWidth + 5 > estimateLabel.frame.width ? .systemFont(ofSize: 11) : normalFont
+        estimateLabel.stringValue = estimate
+        estimateLabel.toolTip = estimate
 
-        gauge.percentage = snapshot.percentage
-        gauge.isCharging = snapshot.isCharging
-        percentageLabel.stringValue = "\(snapshot.percentage)%"
-        estimateLabel.stringValue = BatteryTextFormatter.estimate(
-            for: snapshot,
-            chargeLimit: chargeLimit
-        )
-        externalTitle.stringValue = BatteryTextFormatter.powerTitle(
-            adapterCapacityWatts: snapshot.adapterCapacityWatts
-        )
-        systemValue.stringValue = BatteryTextFormatter.watts(snapshot.systemLoadWatts)
-        externalValue.stringValue = BatteryTextFormatter.watts(snapshot.externalInputWatts)
-        batteryValue.stringValue = BatteryTextFormatter.watts(snapshot.batteryWatts)
-        setAccessibilityLabel(
-            "电池 \(snapshot.percentage)%，\(estimateLabel.stringValue)，电源输入 \(externalValue.stringValue)，电脑 \(systemValue.stringValue)，电池 \(batteryValue.stringValue)"
-        )
+        adapterValue.stringValue = snapshot?.adapterCapacityWatts.map { "\($0) W" }
+            ?? (snapshot?.isOnACPower == false ? "未连接" : "—")
+        inputValue.stringValue = BatteryTextFormatter.watts(snapshot?.externalInputWatts)
+        systemValue.stringValue = BatteryTextFormatter.watts(snapshot?.systemLoadWatts)
+        let watts = snapshot?.batteryWatts
+        let prefix = (watts ?? 0) >= 0.05 ? "+" : ""
+        batteryValue.stringValue = prefix + BatteryTextFormatter.watts(watts)
+        setAccessibilityLabel([
+            "电池 \(percentageLabel.stringValue)",
+            estimateLabel.stringValue,
+            "电源适配器 \(adapterValue.stringValue)",
+            "实时输入 \(inputValue.stringValue)",
+            "电脑 \(systemValue.stringValue)",
+            "电池净功率 \(batteryValue.stringValue)",
+        ].joined(separator: "，"))
     }
 }

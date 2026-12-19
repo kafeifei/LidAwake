@@ -6,14 +6,17 @@ import LidAwakeCore
 final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
     private let editor = ADI2CurveEditorView()
     private let hintLabel = NSTextField(
-        wrappingLabelWithString: "拖动圆点改变曲线形状；拖动右端，上下改最大音量，左右改总次数。曲线越陡，那一段每按一下跳得越多。"
+        wrappingLabelWithString: "拖动圆点改变曲线形状。上下拖动右端设置最大音量，左右拖动设置按键次数。曲线越陡，每按一下的音量变化越大。"
     )
     private let resetButton = NSButton(title: "恢复默认", target: nil, action: nil)
+    private let keyboard = NSButton(checkboxWithTitle: "使用键盘音量键", target: nil, action: nil)
+    private let keyboardDetail = NSTextField(labelWithString: "")
+    var onKeyboardChange: ((Bool) -> Void)?
     var onChange: ((ADI2VolumeCurve) -> Void)?
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 494),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: true
@@ -24,10 +27,17 @@ final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
 
         let content = NSView(frame: window.contentRect(forFrameRect: window.frame))
-        editor.frame = NSRect(x: 12, y: 64, width: 576, height: 384)
+        editor.frame = NSRect(x: 12, y: 98, width: 576, height: 384)
         editor.onChange = { [weak self] curve in
             self?.onChange?(curve)
         }
+        keyboard.frame = NSRect(x: 18, y: 65, width: 130, height: 20)
+        keyboard.target = self
+        keyboard.action = #selector(toggleKeyboard)
+        keyboardDetail.frame = NSRect(x: 154, y: 66, width: 426, height: 16)
+        keyboardDetail.font = .systemFont(ofSize: 11)
+        keyboardDetail.textColor = .secondaryLabelColor
+        keyboardDetail.lineBreakMode = .byTruncatingTail
         hintLabel.frame = NSRect(x: 20, y: 14, width: 440, height: 36)
         hintLabel.font = .systemFont(ofSize: 11)
         hintLabel.textColor = .secondaryLabelColor
@@ -35,7 +45,7 @@ final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
         resetButton.bezelStyle = .rounded
         resetButton.target = self
         resetButton.action = #selector(reset)
-        for view in [editor, hintLabel, resetButton] as [NSView] {
+        for view in [editor, keyboard, keyboardDetail, hintLabel, resetButton] as [NSView] {
             content.addSubview(view)
         }
         window.contentView = content
@@ -48,6 +58,20 @@ final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
 
     func update(curve: ADI2VolumeCurve, currentTenths: Int?) {
         editor.update(curve: curve, currentTenths: currentTenths)
+    }
+
+    func updateKeyboard(enabled: Bool, shortcuts: Bool, problem: String?) {
+        keyboard.title = shortcuts ? "使用音量组合键" : "使用键盘音量键"
+        keyboard.state = enabled ? .on : .off
+        let hint = shortcuts ? "⌃⌘ ↑ / ↓ / M 调音或静音，加按 ⇧ 微调"
+                             : "仅在 ADI-2 输出时临时借用 F18–F20，按住 ⌥⇧ 微调"
+        keyboardDetail.stringValue = problem ?? hint
+        keyboardDetail.toolTip = keyboardDetail.stringValue
+        keyboard.toolTip = hint
+    }
+
+    @objc private func toggleKeyboard() {
+        onKeyboardChange?(keyboard.state == .on)
     }
 
     func present() {

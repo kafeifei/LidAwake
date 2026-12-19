@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import LidAwakeCore
+import OSLog
 import ServiceManagement
 import Sparkle
 
@@ -20,9 +21,9 @@ private enum LoginItemRegistrationError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .requiresApproval:
-            return "请在系统设置的“登录项与扩展”中允许 LidAwake"
+            return "请在系统设置的“登录项与扩展”中允许 lidawake"
         case .unavailable:
-            return "系统无法注册 LidAwake 登录项"
+            return "系统无法注册 lidawake 登录项"
         }
     }
 }
@@ -203,13 +204,15 @@ private final class HelperInstaller: @unchecked Sendable {
 
 }
 
-private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let hasBattery = BatteryReader.hasInternalBattery
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let summaryMenuItem = NSMenuItem()
     private let summaryView = BatterySummaryView()
-    private let statusMenuItem = NSMenuItem(title: "当前：正在确认…", action: nil, keyEquivalent: "")
-    private let enabledMenuItem = NSMenuItem(title: "插电时合盖保持运行", action: nil, keyEquivalent: "")
-    private let batteryAwakeMenuItem = NSMenuItem(title: "电池下也保持运行", action: nil, keyEquivalent: "")
+    private let nano = NanoController()
+    private let popover = NSPopover()
+    private let moreMenu = NSMenu()
+    private lazy var dashboard = NanoDashboard(battery: hasBattery ? summaryView : nil,
+                                               limit: chargeLimitView, volume: adi2VolumeView)
     private let loginItemMenuItem = NSMenuItem(
         title: "允许登录时启动…",
         action: nil,
@@ -236,7 +239,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var batterySnapshot: BatterySnapshot?
     private var chargeLimit: Int?
     private var menuState = MenuState.starting("正在确认状态…")
-    private var batteryAwakeSubmenuShowsStop = false
     private var lidDisplaySleepTrigger = LidDisplaySleepTrigger()
     /// Lazy so the delegates (`self`) exist before the updater starts; the first
     /// access happens in `configureMenu()`, so the updater still starts at launch.
@@ -255,14 +257,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     /// Lazy so a launch that only relocates the app never opens a MIDI client.
     private lazy var adi2Controller = ADI2Controller()
     private let adi2VolumeView = ADI2VolumeView()
-    private let adi2VolumeMenuItem = NSMenuItem()
-    private let adi2VolumeKeysMenuItem = NSMenuItem(title: "用音量键控制 ADI-2 DAC", action: nil, keyEquivalent: "")
     private let adi2CurveMenuItem = NSMenuItem(title: "ADI-2 音量曲线…", action: nil, keyEquivalent: "")
     private lazy var adi2CurveWindow = ADI2CurveWindowController()
     private let adi2SeparatorItem = NSMenuItem.separator()
-    private let volumeKeyTap = VolumeKeyTap()
+    private let volumeShortcuts = VolumeShortcuts()
+    private let mappedKeys = MappedVolumeKeys()
+    private let volumeKeyHold = VolumeKeyHold()
+    private var screenAsleep = false
+    private var sessionInactive = false
+    private var volumeKeyMode = VolumeKeyMode.read()
+    private var outputObserver: DefaultOutputObserver?
     private let volumeHUD = VolumeHUD()
-    private static let adi2VolumeKeysDefaultsKey = "ADI2VolumeKeysEnabled"
+    private var volumeKeyStatus = VolumeKeyStatus.off
+    private lazy var enabledVolumeKeyMode = volumeKeyMode.enabledMode
+    private let volumeLog = Logger(subsystem: "com.kafeifei.LidAwake", category: "ADI2")
+    private var receivedMappedShortcut = false
+    private var repeatedVolumeShortcut = false
     private static let adi2VolumeLimitDefaultsKey = "ADI2VolumeLimitTenths"
     private static let adi2CurvePressCountDefaultsKey = "ADI2CurvePressCount"
     private static let adi2CurveBendXDefaultsKey = "ADI2CurveBendX"
@@ -275,8 +285,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         guard enforceInstallLocation() else { return }
         configureMenu()
         refreshLoginItemRegistration()
-        batterySnapshot = BatteryReader.read()
-        summaryView.update(with: batterySnapshot, chargeLimit: chargeLimit)
         setState(.starting("正在确认状态…"))
         do {
             try ensureConfigurationExists()
@@ -295,6 +303,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         )
         RunLoop.main.add(refreshTimer, forMode: .common)
         timer = refreshTimer
+        sampleNano(force: true)
 
         adi2Controller.onChange = { [weak self] in
             self?.updateADI2MenuItems()
@@ -303,10 +312,46 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard let self, let state = self.adi2Controller.outputs[output] else { return }
             self.volumeHUD.show(output: output, state: state, curve: self.adi2VolumeCurve)
         }
-        volumeKeyTap.handler = { [weak self] key, isKeyDown, modifiers in
-            self?.handleVolumeKey(key, isKeyDown: isKeyDown, modifiers: modifiers) ?? false
+        adi2Controller.onUnconfirmedChange = { [weak self] in
+            guard let self else { return }
+            self.volumeKeyHold.cancelRepeat()
+            var detail = "正在重新连接 MIDI…"
+            if let state = self.adi2Controller.activeState, let level = state.volumeTenths {
+                detail = state.muted ? "设备当前已静音" : "设备当前为 \(ADI2Volume.text(level))"
+            }
+            self.volumeHUD.showNotice(title: "ADI-2 未确认调节", detail: detail, success: false)
         }
-        updateVolumeKeyTap()
+        volumeShortcuts.onPress = { [weak self] in self?.pressVolumeKey($0, source: .shortcuts) }
+        mappedKeys.onPress = { [weak self] in self?.pressVolumeKey($0, source: .mappedKeys) }
+        // Never gate a release on the current output, connection or modifiers.
+        volumeShortcuts.onRelease = { [weak self] in self?.volumeKeyHold.release($0.key) }
+        mappedKeys.onRelease = volumeShortcuts.onRelease
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(keySessionChanged(_:)),
+                                                             name: name, object: nil)
+        }
+        outputObserver = DefaultOutputObserver { [weak self] in self?.updateADI2MenuItems() }
+        updateADI2MenuItems()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        volumeKeyHold.reset()
+        outputObserver = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        mappedKeys.stop()
+        volumeShortcuts.stop()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // A transient volume panel counts as a visible window too. It cannot take focus.
+        guard !menuIsOpen, sender.modalWindow == nil else { return true }
+        if adi2CurveWindow.window?.isVisible == true {
+            adi2CurveWindow.present()
+        } else {
+            statusItem.button?.performClick(nil)
+        }
+        return true
     }
 
     /// Returns false when this launch must stop: the app is either moving itself to
@@ -316,9 +361,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         activateForAlert()
         let alert = NSAlert()
-        alert.messageText = "请将 LidAwake 移到「应用程序」文件夹"
+        alert.messageText = "请将 lidawake 移到「应用程序」文件夹"
         alert.informativeText = """
-            LidAwake 会按自身所在路径注册登录项并安装系统后台服务，因此必须从「应用程序」\
+            lidawake 会按自身所在路径注册登录项并安装系统后台服务，因此必须从「应用程序」\
             （\(InstallLocation.requiredPath)）运行，否则重启后登录项会指向旧位置。\
             可以现在自动移动并重新打开。
             """
@@ -372,7 +417,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 try process.run()
                 process.waitUntilExit()
             } catch {
-                let message = "LidAwake: 无法让显示器睡眠：\(error.localizedDescription)\n"
+                let message = "lidawake: 无法让显示器睡眠：\(error.localizedDescription)\n"
                 FileHandle.standardError.write(Data(message.utf8))
             }
         }
@@ -390,36 +435,36 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func configureMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        summaryMenuItem.view = summaryView
-        statusMenuItem.isEnabled = false
-        menu.addItem(summaryMenuItem)
-
-        if let controller = ChargeLimitController(),
-           (try? controller.availableLimits())?.isEmpty == false {
-            menu.addItem(.separator())
-            let chargeLimitItem = NSMenuItem()
-            let view = ChargeLimitView(controller: controller)
+        if hasBattery, let controller = ChargeLimitController(),
+           let limits = try? controller.availableLimits(), !limits.isEmpty {
+            let view = ChargeLimitView(controller: controller, limits: limits)
             chargeLimit = try? controller.currentLimit()
             view.onLimitChanged = { [weak self] limit in
                 guard let self else { return }
                 self.chargeLimit = limit
                 self.summaryView.update(with: self.batterySnapshot, chargeLimit: limit)
             }
-            chargeLimitItem.view = view
             chargeLimitView = view
-            menu.addItem(chargeLimitItem)
         }
+        dashboard.policy.target = self
+        dashboard.policy.action = #selector(togglePolicy)
+        dashboard.session.target = self
+        dashboard.session.action = #selector(showSessionMenu(_:))
+        dashboard.display.target = self
+        dashboard.display.action = #selector(showDisplayMenu(_:))
+        dashboard.more.target = self
+        dashboard.more.action = #selector(showMoreMenu(_:))
+        nano.meters = dashboard.meters
+        nano.onChange = { [weak self] in self?.updateStatusButton() }
+        let content = NSViewController()
+        content.view = dashboard
+        popover.contentViewController = content
+        popover.contentSize = dashboard.frame.size
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
 
-        menu.addItem(.separator())
-
-        enabledMenuItem.target = self
-        enabledMenuItem.action = #selector(togglePolicy)
-        menu.addItem(enabledMenuItem)
-        menu.addItem(batteryAwakeMenuItem)
-        updateBatteryAwakeMenuItem(until: nil)
-        menu.addItem(statusMenuItem)
+        let menu = moreMenu
         helperRetryMenuItem.target = self
         helperRetryMenuItem.action = #selector(retryHelperInstallation)
         helperRetryMenuItem.isHidden = true
@@ -428,23 +473,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         loginItemMenuItem.action = #selector(openLoginItemsSettings)
         loginItemMenuItem.isHidden = true
         menu.addItem(loginItemMenuItem)
-        menu.addItem(.separator())
-
-        adi2VolumeMenuItem.view = adi2VolumeView
-        adi2VolumeView.onVolumeChanged = { [weak self] tenths in
-            guard let self, let output = self.adi2Controller.activeOutput else { return }
-            self.adi2Controller.setVolume(tenths, on: output)
-        }
-        menu.addItem(adi2VolumeMenuItem)
-        adi2VolumeKeysMenuItem.target = self
-        adi2VolumeKeysMenuItem.action = #selector(toggleADI2VolumeKeys)
-        menu.addItem(adi2VolumeKeysMenuItem)
-        adi2CurveMenuItem.target = self
-        adi2CurveMenuItem.action = #selector(showADI2CurveWindow)
-        menu.addItem(adi2CurveMenuItem)
-        menu.addItem(adi2SeparatorItem)
-        updateADI2MenuItems()
-
+        addADI2Items(to: menu)
         checkForUpdatesMenuItem.target = updaterController
         menu.addItem(checkForUpdatesMenuItem)
         automaticUpdateMenuItem.target = self
@@ -453,17 +482,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateUpdateMenuItems()
         menu.addItem(.separator())
 
-        let batterySettingsItem = NSMenuItem(
-            title: "电池设置…",
-            action: #selector(openBatterySettings),
-            keyEquivalent: ","
-        )
-        batterySettingsItem.target = self
-        menu.addItem(batterySettingsItem)
-        menu.addItem(.separator())
+        if hasBattery {
+            let batterySettingsItem = NSMenuItem(
+                title: "电池设置…",
+                action: #selector(openBatterySettings),
+                keyEquivalent: ","
+            )
+            batterySettingsItem.target = self
+            menu.addItem(batterySettingsItem)
+            menu.addItem(.separator())
+        }
 
         let uninstallItem = NSMenuItem(
-            title: "卸载 LidAwake…",
+            title: "卸载 lidawake…",
             action: #selector(uninstallApp),
             keyEquivalent: ""
         )
@@ -471,25 +502,50 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(uninstallItem)
 
         let quitItem = NSMenuItem(
-            title: "退出电池显示",
+            title: "退出 lidawake 菜单栏",
             action: #selector(quitMenuBar),
             keyEquivalent: "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
-        statusItem.menu = menu
         statusItem.button?.imagePosition = .imageOnly
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(toggleDashboard)
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
+    @objc private func showDisplayMenu(_ sender: NSButton) {
+        nano.displayMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+    }
+
+    @objc private func showMoreMenu(_ sender: NSButton) {
+        moreMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+    }
+
+    private func sampleNano(force: Bool = false) {
+        nano.refresh(open: menuIsOpen, hasBattery: hasBattery,
+                     systemWatts: batterySnapshot?.systemLoadWatts, force: force)
+    }
+
+    @objc private func toggleDashboard() {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
         menuIsOpen = true
+        updateADI2MenuItems()
         refreshLoginItemRegistration()
         chargeLimitView?.refresh()
         refreshStatus()
+        sampleNano(force: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        menuIsOpen = popover.isShown
+        button.highlight(menuIsOpen)
     }
 
-    func menuDidClose(_ menu: NSMenu) {
+    func popoverDidClose(_ notification: Notification) {
         menuIsOpen = false
+        statusItem.button?.highlight(false)
         installPendingUpdateIfIdle()
     }
 
@@ -510,7 +566,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         guard !installer.isCurrentVersionInstalled(configurationPath: configurationPath) else {
             setupError = nil
             helperRetryMenuItem.isHidden = true
-            statusMenuItem.toolTip = nil
+            dashboard.status.toolTip = nil
             return
         }
         setupError = nil
@@ -523,7 +579,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 DispatchQueue.main.async {
                     self?.setupError = nil
                     self?.helperRetryMenuItem.isHidden = true
-                    self?.statusMenuItem.toolTip = nil
+                    self?.dashboard.status.toolTip = nil
                     self?.refreshStatus()
                 }
             } catch {
@@ -536,7 +592,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     self.setupError = (state, error.localizedDescription)
                     self.helperRetryMenuItem.isHidden = false
                     self.helperRetryMenuItem.toolTip = error.localizedDescription
-                    self.statusMenuItem.toolTip = error.localizedDescription
+                    self.dashboard.status.toolTip = error.localizedDescription
                     self.setState(.error(state))
                 }
             }
@@ -544,10 +600,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func refreshStatus() {
-        batterySnapshot = BatteryReader.read()
-        summaryView.update(with: batterySnapshot, chargeLimit: chargeLimit)
+        if hasBattery {
+            batterySnapshot = BatteryReader.read()
+            summaryView.update(with: batterySnapshot, chargeLimit: chargeLimit)
+        }
         updateUpdateMenuItems()
-        updateStatusButton()
 
         // Read the status before looking at `setupError`: a helper that could not be updated
         // is still running, and the lid display logic needs its current `SleepDisabled`.
@@ -557,7 +614,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         latestStatus = data.flatMap { try? decoder.decode(HelperStatus.self, from: $0) }
 
         if let setupError {
-            statusMenuItem.toolTip = setupError.detail
+            dashboard.status.toolTip = setupError.detail
             setState(.error(setupError.state))
             return
         }
@@ -581,11 +638,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         helperRetryMenuItem.isHidden = true
 
-        enabledMenuItem.state = status.policyEnabled ? .on : .off
-        updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil)
+        dashboard.policy.state = status.policyEnabled ? .on : .off
+        if hasBattery { updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil) }
 
         let sessionIsActive = status.batteryAwakeUntil != nil
-        statusMenuItem.toolTip = status.batteryAwakeStopReason == .lowBattery && status.mode == .normal
+        dashboard.status.toolTip = status.batteryAwakeStopReason == .lowBattery && status.mode == .normal
             ? "电量低于阈值，已停止电池保持运行"
             : nil
 
@@ -616,46 +673,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func setState(_ state: MenuState) {
         menuState = state
-        let title = NSMutableAttributedString(
-            string: "●  ",
-            attributes: [.foregroundColor: state.indicatorColor]
-        )
-        title.append(NSAttributedString(
-            string: "当前：" + state.text,
-            attributes: [.foregroundColor: NSColor.secondaryLabelColor]
-        ))
-        statusMenuItem.attributedTitle = title
+        let text: String
+        switch state {
+        case .awake: text = hasBattery ? "已接通电源 · 合盖保持运行" : "已阻止 Mac 自动休眠"
+        case .normal, .disabled: text = hasBattery ? "合盖时睡眠" : "允许 Mac 自动休眠"
+        default: text = state.text
+        }
+        dashboard.showState(text, color: state.indicatorColor)
         updateStatusButton()
     }
 
     private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        let showsUpdateBadge = pendingUpdateVersion != nil
-        // Read the live appearance every tick so the badged icon follows light/dark changes.
-        let appearance = showsUpdateBadge ? button.effectiveAppearance : nil
-        let updateSuffix = pendingUpdateVersion.map { " · 有新版本 \($0)" } ?? ""
-        if let snapshot = batterySnapshot {
-            button.image = BatteryMenuBarIcon.make(
-                percentage: snapshot.percentage,
-                isCharging: snapshot.isCharging,
-                isOnACPower: snapshot.isOnACPower,
-                showsUpdateBadge: showsUpdateBadge,
-                appearance: appearance
-            )
-            button.title = ""
-            button.setAccessibilityLabel("电池 \(snapshot.percentage)%，\(menuState.text)\(updateSuffix)")
-            button.toolTip = "电池 \(snapshot.percentage)% · \(menuState.text)\(updateSuffix)"
-        } else {
-            button.image = BatteryMenuBarIcon.make(
-                percentage: nil,
-                isCharging: false,
-                isOnACPower: false,
-                showsUpdateBadge: showsUpdateBadge,
-                appearance: appearance
-            )
-            button.title = ""
-            button.setAccessibilityLabel(menuState.text + updateSuffix)
-            button.toolTip = menuState.text + updateSuffix
+        nano.update(button, hasBattery: hasBattery, battery: batterySnapshot, badge: pendingUpdateVersion != nil)
+        var text = "lidawake · " + menuState.text
+        if let battery = batterySnapshot {
+            text += " · 电池 \(battery.percentage)%"
+            if battery.isOnACPower { text += battery.isCharging ? " 充电中" : " 已接通电源" }
+        }
+        if let version = pendingUpdateVersion { text += " · 有新版本 \(version)" }
+        if button.toolTip != text {
+            button.setAccessibilityLabel(text)
+            button.toolTip = text
         }
     }
 
@@ -717,7 +756,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         configuration.enabled.toggle()
         do {
             try writeConfiguration(configuration)
-            enabledMenuItem.state = configuration.enabled ? .on : .off
+            dashboard.policy.state = configuration.enabled ? .on : .off
             notifyConfigurationChanged()
         } catch {
             setState(.error("无法保存开关状态"))
@@ -745,43 +784,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    /// Rebuilds the submenu so the running session offers 停止 and a restart of each duration.
-    /// The submenu itself only changes when the session starts or stops; the title refreshes every tick.
-    private func updateBatteryAwakeMenuItem(until: Date?) {
-        let sessionIsActive = until != nil
-        if batteryAwakeMenuItem.submenu == nil || sessionIsActive != batteryAwakeSubmenuShowsStop {
-            let submenu = NSMenu()
-            if sessionIsActive {
-                let stopItem = NSMenuItem(
-                    title: "停止",
-                    action: #selector(stopBatteryAwakeSession),
-                    keyEquivalent: ""
-                )
-                stopItem.target = self
-                submenu.addItem(stopItem)
-                submenu.addItem(.separator())
-            }
-            for duration in BatteryAwakeDuration.allCases {
-                let item = NSMenuItem(
-                    title: duration.title,
-                    action: #selector(startBatteryAwakeSession(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.tag = duration.rawValue
-                submenu.addItem(item)
-            }
-            batteryAwakeMenuItem.submenu = submenu
-            batteryAwakeSubmenuShowsStop = sessionIsActive
+    @objc private func showSessionMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        let stop = menu.addItem(withTitle: "关闭", action: #selector(stopBatteryAwakeSession), keyEquivalent: "")
+        stop.target = self
+        stop.state = sender.title == "关闭" ? .on : .off
+        menu.addItem(.separator())
+        for duration in BatteryAwakeDuration.allCases {
+            let item = menu.addItem(withTitle: duration.title, action: #selector(startBatteryAwakeSession(_:)),
+                                    keyEquivalent: "")
+            item.target = self
+            item.tag = duration.rawValue
         }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+    }
 
-        if let until {
-            batteryAwakeMenuItem.title = "电池下保持运行 · " + remainingText(until: until)
-            batteryAwakeMenuItem.state = .on
-        } else {
-            batteryAwakeMenuItem.title = "电池下也保持运行"
-            batteryAwakeMenuItem.state = .off
-        }
+    private func updateBatteryAwakeMenuItem(until: Date?) {
+        dashboard.session.title = until.map { remainingText(until: $0) } ?? "关闭"
     }
 
     private func remainingMinutes(until: Date) -> Int {
@@ -796,17 +815,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func statusTimerFired() {
         refreshStatus()
         sleepDisplayIfLidIsClosed()
+        sampleNano()
         adi2Controller.tick()
-        // Picks the tap up as soon as the Accessibility permission is granted.
-        if !volumeKeyTap.isRunning, UserDefaults.standard.bool(forKey: Self.adi2VolumeKeysDefaultsKey) {
-            updateVolumeKeyTap()
+        if menuIsOpen && !adi2Controller.isConnected {
+            adi2VolumeView.update(system: SystemVolume.read())
         }
+        // Re-evaluate the output, keyboard connection and device reading.
+        refreshVolumeKeys()
     }
 
     // MARK: ADI-2 DAC volume
 
-    private var adi2VolumeKeysEnabled: Bool {
-        UserDefaults.standard.bool(forKey: Self.adi2VolumeKeysDefaultsKey)
+    private var canAdjustCurrentDAC: Bool {
+        adi2Controller.isConnected && adi2Controller.activeState?.volumeTenths != nil && DefaultOutputDevice.isADI2DAC()
     }
 
     /// The curve the keys, the slider and the HUD follow; the volume limit is its ceiling.
@@ -822,6 +843,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func saveADI2VolumeCurve(_ curve: ADI2VolumeCurve) {
+        volumeKeyHold.cancelRepeat()
         let defaults = UserDefaults.standard
         defaults.set(curve.ceilingTenths, forKey: Self.adi2VolumeLimitDefaultsKey)
         defaults.set(curve.pressCount, forKey: Self.adi2CurvePressCountDefaultsKey)
@@ -831,84 +853,152 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func showADI2CurveWindow() {
+        popover.performClose(nil)
+        volumeHUD.dismissLimit()
         adi2CurveWindow.onChange = { [weak self] curve in
             self?.saveADI2VolumeCurve(curve)
         }
+        adi2CurveWindow.onKeyboardChange = { [weak self] enabled in
+            guard let self else { return }
+            self.setVolumeKeyMode(enabled ? self.enabledVolumeKeyMode : .menu)
+        }
+        updateKeyboardSetting()
         adi2CurveWindow.update(curve: adi2VolumeCurve, currentTenths: adi2Controller.activeState?.volumeTenths)
         adi2CurveWindow.present()
     }
 
-    @objc private func toggleADI2VolumeKeys() {
-        let enabled = !adi2VolumeKeysEnabled
-        UserDefaults.standard.set(enabled, forKey: Self.adi2VolumeKeysDefaultsKey)
-        if enabled, !VolumeKeyTap.isTrusted {
-            VolumeKeyTap.requestTrust()
+    private func addADI2Items(to menu: NSMenu) {
+        adi2VolumeView.onOpenCurve = { [weak self] in self?.showADI2CurveWindow() }
+        volumeHUD.onOpenCurve = adi2VolumeView.onOpenCurve
+        adi2VolumeView.onSystemChange = { [weak self] in
+            self?.adi2VolumeView.update(system: SystemVolume.read())
         }
-        updateVolumeKeyTap()
+        volumeHUD.menuView = adi2VolumeView
+        adi2VolumeView.onVolumeChanged = { [weak self] tenths in
+            guard let self, let output = self.adi2Controller.activeOutput,
+                  self.adi2Controller.activeState?.locked == false else { return }
+            self.adi2Controller.setVolume(tenths, on: output)
+        }
+        adi2VolumeView.onButton = { [weak self] key in
+            self?.adjustVolume(key, fine: NSEvent.modifierFlags.contains([.option, .shift]), showHUD: false)
+        }
+        adi2CurveMenuItem.target = self
+        adi2CurveMenuItem.action = #selector(showADI2CurveWindow)
+        menu.addItem(adi2CurveMenuItem)
+        menu.addItem(adi2SeparatorItem)
     }
 
-    private func updateVolumeKeyTap() {
-        if adi2VolumeKeysEnabled {
-            volumeKeyTap.start()
-        } else {
-            volumeKeyTap.stop()
-        }
-        updateADI2MenuItems()
+    private func updateKeyboardSetting() {
+        adi2CurveWindow.updateKeyboard(enabled: volumeKeyMode != .menu,
+                                       shortcuts: enabledVolumeKeyMode == .shortcuts,
+                                       problem: volumeKeyStatus.problem)
     }
 
-    /// The section only appears while an ADI-2 DAC is attached.
+    private func setVolumeKeyMode(_ selected: VolumeKeyMode) {
+        guard selected != volumeKeyMode else { return }
+        volumeKeyHold.reset()
+        volumeKeyMode = selected
+        selected.save()
+        refreshVolumeKeys()
+    }
+
+    @objc private func keySessionChanged(_ event: Notification) {
+        switch event.name {
+        case NSWorkspace.screensDidSleepNotification: screenAsleep = true
+        case NSWorkspace.screensDidWakeNotification: screenAsleep = false
+        case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
+        default: return
+        }
+        if screenAsleep || sessionInactive { volumeKeyHold.reset() }
+        refreshVolumeKeys()
+    }
+
+    private func pressVolumeKey(_ binding: VolumeShortcuts.Binding, source: VolumeKeyMode) {
+        guard volumeKeyMode == source, volumeKeyStatus.isRunning, canAdjustCurrentDAC,
+              !screenAsleep, !sessionInactive, let output = adi2Controller.activeOutput else { return }
+        if source == .mappedKeys, !receivedMappedShortcut {
+            receivedMappedShortcut = true
+            volumeLog.info("Initial mapped volume shortcut received")
+        }
+
+        // Pin the gesture to one DAC output. A held key must never start
+        // adjusting newly connected headphones or undo a physical knob turn.
+        var previousLevel: Int?
+        volumeKeyHold.press(binding.key) { [weak self] in
+            guard let self, self.volumeKeyMode == source, self.volumeKeyStatus.isRunning,
+                  !self.screenAsleep, !self.sessionInactive, self.canAdjustCurrentDAC,
+                  self.adi2Controller.activeOutput == output, let state = self.adi2Controller.activeState,
+                  let level = state.volumeTenths else { return false }
+            if source == .mappedKeys && !self.mappedKeys.isRunning { return false }
+            if let previousLevel {
+                guard !state.locked, !state.muted, level == previousLevel else { return false }
+                if !self.repeatedVolumeShortcut {
+                    self.repeatedVolumeShortcut = true
+                    self.volumeLog.info("Initial held volume shortcut repeated")
+                }
+            }
+            self.adjustVolume(binding.key, fine: binding.fine, showHUD: true)
+            guard binding.key != .mute, self.adi2Controller.activeOutput == output,
+                  let next = self.adi2Controller.activeState?.volumeTenths, next != level else { return false }
+            previousLevel = next
+            return binding.key == .up ? next < self.adi2VolumeCurve.ceilingTenths : next > ADI2Volume.minimumTenths
+        }
+    }
+
     private func updateADI2MenuItems() {
-        let connected = adi2Controller.isConnected
-        adi2VolumeMenuItem.isHidden = !connected
-        adi2VolumeKeysMenuItem.isHidden = !connected
-        adi2CurveMenuItem.isHidden = !connected
-        adi2SeparatorItem.isHidden = !connected
         let curve = adi2VolumeCurve
         adi2VolumeView.curve = curve
+        if !adi2Controller.isConnected || (adi2Controller.activeState?.volumeTenths ?? ADI2Volume.minimumTenths) < curve.ceilingTenths {
+            volumeHUD.dismissLimit()
+        }
         if adi2CurveWindow.window?.isVisible == true {
             adi2CurveWindow.update(curve: curve, currentTenths: adi2Controller.activeState?.volumeTenths)
         }
-        adi2VolumeView.update(output: adi2Controller.activeOutput, state: adi2Controller.activeState)
-
-        let enabled = adi2VolumeKeysEnabled
-        adi2VolumeKeysMenuItem.state = enabled ? .on : .off
-        if enabled, !volumeKeyTap.isRunning {
-            adi2VolumeKeysMenuItem.title = "用音量键控制 ADI-2 DAC（需要辅助功能权限）"
-            adi2VolumeKeysMenuItem.toolTip = "在系统设置 › 隐私与安全性 › 辅助功能中允许 LidAwake"
+        if adi2Controller.isConnected {
+            adi2VolumeView.update(output: adi2Controller.activeOutput, state: adi2Controller.activeState,
+                                  timedOut: adi2Controller.timedOut)
         } else {
-            adi2VolumeKeysMenuItem.title = "用音量键控制 ADI-2 DAC"
-            adi2VolumeKeysMenuItem.toolTip = "ADI-2 DAC 是默认输出时，音量键直接调节 DAC 内部音量；按“ADI-2 音量曲线”一格一格调，按住 ⌥⇧ 微调"
+            adi2VolumeView.update(system: SystemVolume.read())
+        }
+        refreshVolumeKeys()
+    }
+
+    private func refreshVolumeKeys() {
+        let connected = adi2Controller.isConnected
+        adi2CurveMenuItem.isHidden = !connected
+        adi2SeparatorItem.isHidden = !connected
+
+        let status = VolumeKeyStatus.refresh(
+            mode: volumeKeyMode,
+            connected: connected,
+            defaultOutput: DefaultOutputDevice.isADI2DAC(),
+            hasLevel: adi2Controller.activeState?.volumeTenths != nil,
+            timedOut: adi2Controller.timedOut,
+            shortcuts: volumeShortcuts,
+            mapped: mappedKeys,
+            mappingPaused: screenAsleep || sessionInactive
+        )
+        if !status.isRunning { volumeKeyHold.reset() }
+        if adi2Controller.activeState?.locked == true { volumeKeyHold.cancelRepeat() }
+        guard status != volumeKeyStatus else { return }
+        let previous = volumeKeyStatus
+        volumeKeyStatus = status
+        volumeLog.info("Volume keys: \(String(describing: status), privacy: .public)")
+        if adi2CurveWindow.window?.isVisible == true { updateKeyboardSetting() }
+        if previous.isRunning, status == .checkMIDI {
+            volumeHUD.showNotice(title: "ADI-2 暂无响应", detail: "检查 USB 连接和 MIDI Control", success: false)
         }
     }
 
-    /// Returns true when the key belongs to the DAC; false hands it back to macOS unchanged.
-    private func handleVolumeKey(_ key: VolumeKey, isKeyDown: Bool, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard adi2VolumeKeysEnabled,
-              adi2Controller.isConnected,
-              let output = adi2Controller.activeOutput,
-              let state = adi2Controller.activeState,
-              let current = state.volumeTenths,
-              DefaultOutputDevice.isADI2DAC() else {
-            return false
-        }
-        guard isKeyDown else { return true }
+    private func adjustVolume(_ key: VolumeKey, fine: Bool, showHUD: Bool) {
+        adi2Controller.adjust(key, fine: fine, curve: adi2VolumeCurve)
+        if showHUD { showCurrentVolume() }
+    }
 
-        let curve = adi2VolumeCurve
-        let fine = modifiers.contains([.option, .shift])
-        switch key {
-        case .up where !state.locked:
-            adi2Controller.setVolume(curve.stepped(current, fine: fine, up: true), on: output)
-        case .down where !state.locked:
-            adi2Controller.setVolume(curve.stepped(current, fine: fine, up: false), on: output)
-        case .mute:
-            adi2Controller.setMuted(!state.muted, on: output)
-        default:
-            break
-        }
-        if let updated = adi2Controller.activeState {
-            volumeHUD.show(output: output, state: updated, curve: curve)
-        }
-        return true
+    private func showCurrentVolume() {
+        guard let output = adi2Controller.activeOutput, let state = adi2Controller.activeState else { return }
+        volumeHUD.show(output: output, state: state, curve: adi2VolumeCurve)
     }
 
     @objc private func retryHelperInstallation() {
@@ -938,7 +1028,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func uninstallApp() {
         activateForAlert()
         let alert = NSAlert()
-        alert.messageText = "卸载 LidAwake？"
+        alert.messageText = "卸载 lidawake？"
         alert.informativeText = "将恢复正常睡眠，移除后台服务、登录项、配置并删除应用本体；过程中会请求一次管理员授权。"
         alert.addButton(withTitle: "卸载")
         alert.addButton(withTitle: "取消")
@@ -962,7 +1052,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func presentUninstallFailure(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "无法卸载 LidAwake"
+        alert.messageText = "无法卸载 lidawake"
         alert.informativeText = message
         alert.addButton(withTitle: "好")
         alert.runModal()
@@ -986,7 +1076,7 @@ extension AppDelegate: SPUUpdaterDelegate {
     ) -> Bool {
         let version = item.displayVersionString
         pendingImmediateInstall = {
-            let message = "LidAwake: 正在安装更新 \(version) 并重新启动\n"
+            let message = "lidawake: 正在安装更新 \(version) 并重新启动\n"
             FileHandle.standardError.write(Data(message.utf8))
             immediateInstallHandler()
         }
@@ -1027,13 +1117,17 @@ extension AppDelegate: SPUStandardUserDriverDelegate {
     }
 }
 
+if CommandLine.arguments.dropFirst().first == MappingCleanup.flag {
+    MappingCleanup.run()
+}
+
 // The uninstall script puts the login item back when the administrator step is cancelled.
 if CommandLine.arguments.dropFirst().first == "--register-login-item" {
     do {
         try LoginItemRegistration.ensureRegistered()
         exit(EXIT_SUCCESS)
     } catch {
-        let message = "LidAwake: 无法注册登录项：\(error.localizedDescription)\n"
+        let message = "lidawake: 无法注册登录项：\(error.localizedDescription)\n"
         FileHandle.standardError.write(Data(message.utf8))
         exit(EXIT_FAILURE)
     }
@@ -1044,7 +1138,7 @@ if CommandLine.arguments.dropFirst().first == "--unregister-login-item" {
         try LoginItemRegistration.unregister()
         exit(EXIT_SUCCESS)
     } catch {
-        let message = "LidAwake: 无法取消登录项：\(error.localizedDescription)\n"
+        let message = "lidawake: 无法取消登录项：\(error.localizedDescription)\n"
         FileHandle.standardError.write(Data(message.utf8))
         exit(EXIT_FAILURE)
     }

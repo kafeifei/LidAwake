@@ -1,6 +1,23 @@
 # Changelog
 
-All notable changes to LidAwake are documented in this file.
+All notable changes to lidawake are documented in this file.
+
+## 0.3.0 - 2026-12-18
+
+- Use the display name **lidawake** in every language. The bundle ID, installation path, saved preferences and Sparkle feed remain unchanged.
+
+- Integrate Nano CPU, memory, GPU and network monitoring in a single configurable status item. Show usage gauges, power readings including ANE, system power and network history in a native popover.
+- Keep audio controls visible with or without an ADI-2. Use the default Core Audio output when the DAC is disconnected.
+- Keep separate battery, adapter rating, live input and system power readings and add a compact charge limit selector on supported laptops.
+- Support holding volume up or down on Magic Keyboard and the panel. Start immediately, repeat after 350 ms and stop on release, a limit, or output changes. Mute toggles once per press.
+- Replace the keyboard mode menu and trial dialog with one switch in the volume curve window. Preserve the user's existing key selection. Release the temporary F18–F20 mappings when inactive.
+- Remove global event taps and permission requests from ADI-2 keyboard control. The previous interception preference cannot enable a new mapping. Keep the upper-right ADI-2 indicator and leave volume keys to macOS on other outputs.
+- Open the volume curve editor directly from the ADI-2 row or on-screen volume indicator when the level reaches the configured ceiling.
+- Check the first adjustment against the DAC, read back missing replies, and reconnect without replaying a write.
+- Process MIDI replies while a status menu is tracking. Move the ADI-2 indicator aside only if the open menu overlaps it.
+- Prevent a delayed reply from undoing a newer volume step during rapid key presses. Keep the slider in sync after pressing a menu button or releasing a drag.
+- Add volume down, volume up, and mute buttons alongside the slider. All of these controls work without keyboard access. Clear stale readings and release shortcuts if the device goes silent.
+- On Macs without an internal battery, show only the selected metrics in the menu bar and put volume controls first. Hide the battery placeholders, battery timers, and battery settings.
 
 ## 0.2.8 - 2026-12-18
 

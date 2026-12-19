@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import LidAwakeApp
 
@@ -56,6 +57,30 @@ final class ChargeLimitControllerTests: XCTestCase {
         XCTAssertEqual(try controller.currentLimit(), 80)
         try controller.setLimit(90)
         XCTAssertEqual(try controller.currentLimit(), 90)
+    }
+
+    @MainActor
+    func testDashboardLimitSelectionOnlyPublishesConfirmedChanges() async throws {
+        _ = NSApplication.shared
+        let controller = try XCTUnwrap(ChargeLimitController(clientClass: TestChargeLimitClient.self))
+        let limit = ChargeLimitView(controller: controller, limits: try controller.availableLimits())
+        let volume = ADI2VolumeView()
+        let panel = NanoDashboard(battery: BatterySummaryView(), limit: limit, volume: volume)
+        XCTAssertTrue(panel.session.superview === panel)
+        XCTAssertTrue(panel.subviews.allSatisfy { panel.bounds.contains($0.frame) })
+        XCTAssertLessThan(limit.frame.maxY, volume.frame.minY)
+        let picker = try XCTUnwrap(limit.subviews.compactMap { $0 as? NSSegmentedControl }.first)
+        var changed: [Int] = []
+        limit.onLimitChanged = { changed.append($0) }
+        XCTAssertEqual(picker.selectedSegment, 0)
+        picker.selectedSegment = 2
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        XCTAssertEqual(changed, [90])
+        TestChargeLimitClient.failingOperation = .set
+        picker.selectedSegment = 4
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        XCTAssertEqual(picker.selectedSegment, 2)
+        XCTAssertEqual(changed, [90])
     }
 
     func testUnavailableLimitsErrorSurvivesAutoreleasePool() throws {

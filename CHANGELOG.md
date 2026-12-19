@@ -2,6 +2,16 @@
 
 All notable changes to LidAwake are documented in this file.
 
+## Unreleased
+
+- ADI-2 volume keys can now work with Input Monitoring alone. Existing event filtering access still suppresses the system volume indicator. The menu shows a checkmark only while a listener is active on the default ADI-2 output.
+- Show a setup window with actions for missing permission, the wrong audio output, a stalled MIDI connection, and listener failures. Opening LidAwake again brings back the setup window or menu.
+- Restore a saved keyboard preference after relaunch and show the connected output and level. Check the first adjustment against the DAC, read back missing replies, and reconnect without replaying a write.
+- Process MIDI replies while a status menu is tracking. Keep the ADI-2 level visible near the bottom of the screen, clear of the open menu and the system volume indicator.
+- Prevent a delayed reply from undoing a newer volume step during rapid key presses. Keep the slider in sync after pressing a menu button or releasing a drag.
+- Add volume down, volume up, and mute buttons alongside the slider. All of these controls work without keyboard access. Clear stale readings and stop listening if the device goes silent.
+- On Macs without an internal battery, show a desktop icon and put ADI-2 first. Hide the battery placeholders, battery timers, and battery settings.
+
 ## 0.2.7 - 2026-11-12
 
 - Fix a startup crash on Mac Studio and other Macs where PowerUI rejects charge-limit queries. The runtime bridge now treats all three `NSError **` outputs as autoreleasing, preventing an error object from being released twice when the autorelease pool drains.

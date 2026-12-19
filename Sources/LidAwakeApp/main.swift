@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import LidAwakeCore
+import OSLog
 import ServiceManagement
 import Sparkle
 
@@ -204,6 +205,7 @@ private final class HelperInstaller: @unchecked Sendable {
 }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let hasBattery = BatteryReader.hasInternalBattery
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let summaryMenuItem = NSMenuItem()
     private let summaryView = BatterySummaryView()
@@ -263,6 +265,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let adi2SeparatorItem = NSMenuItem.separator()
     private let volumeKeyTap = VolumeKeyTap()
     private let volumeHUD = VolumeHUD()
+    private var volumeKeyStatus = VolumeKeyStatus.off
+    private var volumeKeyRestoration = VolumeKeyRestoration.waiting
+    private var volumeKeySetup: VolumeKeySetup?
+    private let volumeLog = Logger(subsystem: "com.kafeifei.LidAwake", category: "ADI2")
+    private var didRequestInputMonitoring = false
+    private var showedVolumeKeyHint = false
     private static let adi2VolumeKeysDefaultsKey = "ADI2VolumeKeysEnabled"
     private static let adi2VolumeLimitDefaultsKey = "ADI2VolumeLimitTenths"
     private static let adi2CurvePressCountDefaultsKey = "ADI2CurvePressCount"
@@ -309,10 +317,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard let self, let state = self.adi2Controller.outputs[output] else { return }
             self.volumeHUD.show(output: output, state: state, curve: self.adi2VolumeCurve)
         }
-        volumeKeyTap.handler = { [weak self] key, isKeyDown, modifiers in
-            self?.handleVolumeKey(key, isKeyDown: isKeyDown, modifiers: modifiers) ?? false
+        adi2Controller.onUnconfirmedChange = { [weak self] in
+            guard let self else { return }
+            var detail = "正在重新连接 MIDI…"
+            if let state = self.adi2Controller.activeState, let level = state.volumeTenths {
+                detail = state.muted ? "设备当前已静音" : "设备当前为 \(ADI2Volume.text(level))"
+            }
+            self.volumeHUD.showNotice(title: "ADI-2 未确认调节", detail: detail, success: false)
         }
-        updateVolumeKeyTap()
+        volumeKeyTap.handler = { [weak self] event, modifiers in
+            self?.handleVolumeKey(event, modifiers: modifiers) ?? false
+        }
+        updateADI2MenuItems()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // A transient volume panel counts as a visible window too. It cannot take focus.
+        guard !menuIsOpen, sender.modalWindow == nil else { return true }
+        if volumeKeySetup?.window?.isVisible == true {
+            volumeKeySetup?.present(volumeKeyStatus)
+        } else if adi2CurveWindow.window?.isVisible == true {
+            adi2CurveWindow.present()
+        } else {
+            statusItem.button?.performClick(nil)
+        }
+        return true
     }
 
     /// Returns false when this launch must stop: the app is either moving itself to
@@ -406,9 +435,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.delegate = self
         summaryMenuItem.view = summaryView
         statusMenuItem.isEnabled = false
-        menu.addItem(summaryMenuItem)
+        if hasBattery {
+            menu.addItem(summaryMenuItem)
+        } else {
+            addADI2Items(to: menu)
+            enabledMenuItem.title = "阻止 Mac 自动休眠"
+        }
 
-        if let controller = ChargeLimitController(),
+        if hasBattery, let controller = ChargeLimitController(),
            (try? controller.availableLimits())?.isEmpty == false {
             menu.addItem(.separator())
             let chargeLimitItem = NSMenuItem()
@@ -424,13 +458,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             menu.addItem(chargeLimitItem)
         }
 
-        menu.addItem(.separator())
+        if hasBattery { menu.addItem(.separator()) }
 
         enabledMenuItem.target = self
         enabledMenuItem.action = #selector(togglePolicy)
         menu.addItem(enabledMenuItem)
-        menu.addItem(batteryAwakeMenuItem)
-        updateBatteryAwakeMenuItem(until: nil)
+        if hasBattery {
+            menu.addItem(batteryAwakeMenuItem)
+            updateBatteryAwakeMenuItem(until: nil)
+        }
         menu.addItem(statusMenuItem)
         helperRetryMenuItem.target = self
         helperRetryMenuItem.action = #selector(retryHelperInstallation)
@@ -442,20 +478,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(loginItemMenuItem)
         menu.addItem(.separator())
 
-        adi2VolumeMenuItem.view = adi2VolumeView
-        adi2VolumeView.onVolumeChanged = { [weak self] tenths in
-            guard let self, let output = self.adi2Controller.activeOutput else { return }
-            self.adi2Controller.setVolume(tenths, on: output)
-        }
-        menu.addItem(adi2VolumeMenuItem)
-        adi2VolumeKeysMenuItem.target = self
-        adi2VolumeKeysMenuItem.action = #selector(toggleADI2VolumeKeys)
-        menu.addItem(adi2VolumeKeysMenuItem)
-        adi2CurveMenuItem.target = self
-        adi2CurveMenuItem.action = #selector(showADI2CurveWindow)
-        menu.addItem(adi2CurveMenuItem)
-        menu.addItem(adi2SeparatorItem)
-        updateADI2MenuItems()
+        if hasBattery { addADI2Items(to: menu) }
 
         checkForUpdatesMenuItem.target = updaterController
         menu.addItem(checkForUpdatesMenuItem)
@@ -465,14 +488,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateUpdateMenuItems()
         menu.addItem(.separator())
 
-        let batterySettingsItem = NSMenuItem(
-            title: "电池设置…",
-            action: #selector(openBatterySettings),
-            keyEquivalent: ","
-        )
-        batterySettingsItem.target = self
-        menu.addItem(batterySettingsItem)
-        menu.addItem(.separator())
+        if hasBattery {
+            let batterySettingsItem = NSMenuItem(
+                title: "电池设置…",
+                action: #selector(openBatterySettings),
+                keyEquivalent: ","
+            )
+            batterySettingsItem.target = self
+            menu.addItem(batterySettingsItem)
+            menu.addItem(.separator())
+        }
 
         let uninstallItem = NSMenuItem(
             title: "卸载 LidAwake…",
@@ -483,7 +508,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(uninstallItem)
 
         let quitItem = NSMenuItem(
-            title: "退出电池显示",
+            title: "退出 LidAwake 菜单栏",
             action: #selector(quitMenuBar),
             keyEquivalent: "q"
         )
@@ -495,6 +520,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
+        updateADI2MenuItems()
         refreshLoginItemRegistration()
         chargeLimitView?.refresh()
         refreshStatus()
@@ -584,7 +610,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         enabledMenuItem.state = status.policyEnabled ? .on : .off
-        updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil)
+        if hasBattery { updateBatteryAwakeMenuItem(until: status.batteryAwakeUntil) }
 
         let sessionIsActive = status.batteryAwakeUntil != nil
         statusMenuItem.toolTip = status.batteryAwakeStopReason == .lowBattery && status.mode == .normal
@@ -635,7 +661,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let showsUpdateBadge = pendingUpdateVersion != nil
         // Read the live appearance every tick so the badged icon follows light/dark changes.
         let appearance = showsUpdateBadge ? button.effectiveAppearance : nil
-        let updateSuffix = pendingUpdateVersion.map { " · 有新版本 \($0)" } ?? ""
+        var updateSuffix = pendingUpdateVersion.map { " · 有新版本 \($0)" } ?? ""
+        if volumeKeyStatus.menuAction == .configure {
+            updateSuffix += " · " + volumeKeyStatus.title
+        }
+        if !hasBattery {
+            button.image = BatteryMenuBarIcon.desktop(showsUpdateBadge: showsUpdateBadge, appearance: appearance)
+            button.title = ""
+            let text = "LidAwake · " + menuState.text + updateSuffix
+            button.setAccessibilityLabel(text)
+            button.toolTip = text
+            return
+        }
         if let snapshot = batterySnapshot {
             button.image = BatteryMenuBarIcon.make(
                 percentage: snapshot.percentage,
@@ -803,10 +840,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func statusTimerFired() {
         refreshStatus()
         adi2Controller.tick()
-        // Picks the tap up as soon as the Accessibility permission is granted.
-        if !volumeKeyTap.isRunning, UserDefaults.standard.bool(forKey: Self.adi2VolumeKeysDefaultsKey) {
-            updateVolumeKeyTap()
-        }
+        // Re-evaluate the route and permission in both directions, including revocation.
+        refreshVolumeKeys()
     }
 
     // MARK: ADI-2 DAC volume
@@ -844,77 +879,192 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         adi2CurveWindow.present()
     }
 
+    private func addADI2Items(to menu: NSMenu) {
+        adi2VolumeMenuItem.view = adi2VolumeView
+        volumeHUD.menuView = adi2VolumeView
+        adi2VolumeView.onVolumeChanged = { [weak self] tenths in
+            guard let self, let output = self.adi2Controller.activeOutput,
+                  self.adi2Controller.activeState?.locked == false else { return }
+            self.adi2Controller.setVolume(tenths, on: output)
+        }
+        adi2VolumeView.onButton = { [weak self] key in
+            self?.adjustVolume(key, fine: NSEvent.modifierFlags.contains([.option, .shift]), showHUD: false)
+        }
+        menu.addItem(adi2VolumeMenuItem)
+        adi2VolumeKeysMenuItem.target = self
+        adi2VolumeKeysMenuItem.action = #selector(toggleADI2VolumeKeys)
+        menu.addItem(adi2VolumeKeysMenuItem)
+        adi2CurveMenuItem.target = self
+        adi2CurveMenuItem.action = #selector(showADI2CurveWindow)
+        menu.addItem(adi2CurveMenuItem)
+        menu.addItem(adi2SeparatorItem)
+        adi2VolumeKeysMenuItem.toolTip = VolumeKeyStatus.off.detail
+    }
+
     @objc private func toggleADI2VolumeKeys() {
-        let enabled = !adi2VolumeKeysEnabled
-        UserDefaults.standard.set(enabled, forKey: Self.adi2VolumeKeysDefaultsKey)
-        if enabled, !VolumeKeyTap.isTrusted {
-            VolumeKeyTap.requestTrust()
+        switch volumeKeyStatus.menuAction {
+        case .disable:
+            disableVolumeKeys()
+            return
+        case .enable:
+            UserDefaults.standard.set(true, forKey: Self.adi2VolumeKeysDefaultsKey)
+        case .configure:
+            break
         }
-        updateVolumeKeyTap()
+        showedVolumeKeyHint = true
+        refreshVolumeKeys()
+        if volumeKeyStatus.isRunning { return }
+        if volumeKeySetup == nil {
+            volumeKeySetup = VolumeKeySetup()
+            volumeKeySetup?.onAction = { [weak self] action in self?.performVolumeKeySetup(action) }
+        }
+        volumeKeySetup?.present(volumeKeyStatus)
     }
 
-    private func updateVolumeKeyTap() {
-        if adi2VolumeKeysEnabled {
-            volumeKeyTap.start()
-        } else {
+    private func disableVolumeKeys() {
+        UserDefaults.standard.set(false, forKey: Self.adi2VolumeKeysDefaultsKey)
+        volumeKeySetup?.close()
+        refreshVolumeKeys()
+    }
+
+    private func performVolumeKeySetup(_ action: VolumeKeySetup.Action) {
+        switch action {
+        case .inputMonitoring:
+            // A request can return without a dialog (for example after a denial).
+            // Keep a direct route to the pane even if the request was already made.
+            if !didRequestInputMonitoring, !CGPreflightListenEventAccess() {
+                didRequestInputMonitoring = true
+                _ = CGRequestListenEventAccess()
+            }
+            refreshVolumeKeys()
+            guard volumeKeyStatus == .needsPermission else { return }
+            openSettings("com.apple.preference.security?Privacy_ListenEvent")
+        case .sound:
+            openSettings("com.apple.Sound-Settings.extension")
+        case .reconnect:
+            adi2Controller.connect(force: true)
+            updateADI2MenuItems()
+            if !adi2Controller.isConnected {
+                volumeKeySetup?.showFailure("仍找不到 MIDI 端口。请检查 USB 连接和 DAC 的 MIDI Control 设置。")
+            }
+        case .retry:
             volumeKeyTap.stop()
+            refreshVolumeKeys()
+            if volumeKeyStatus == .failed {
+                volumeKeySetup?.showFailure("重试后仍无法启动。请退出并重新打开 LidAwake。")
+            }
+        case .relaunch:
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) {
+                [weak self] app, _ in
+                DispatchQueue.main.async {
+                    if let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                        NSApp.terminate(nil)
+                    } else {
+                        self?.volumeKeySetup?.showFailure("无法自动重启。请从菜单退出 LidAwake，再重新打开。")
+                    }
+                }
+            }
+        case .disable:
+            disableVolumeKeys()
+        case .done:
+            volumeKeySetup?.close()
         }
-        updateADI2MenuItems()
     }
 
-    /// The section only appears while an ADI-2 DAC is attached.
+    private func openSettings(_ pane: String) {
+        guard let url = URL(string: "x-apple.systempreferences:" + pane),
+              NSWorkspace.shared.open(url) else {
+            volumeKeySetup?.showFailure("无法自动打开。请从苹果菜单打开“系统设置”，按照上面的说明操作。")
+            return
+        }
+    }
+
     private func updateADI2MenuItems() {
-        let connected = adi2Controller.isConnected
-        adi2VolumeMenuItem.isHidden = !connected
-        adi2VolumeKeysMenuItem.isHidden = !connected
-        adi2CurveMenuItem.isHidden = !connected
-        adi2SeparatorItem.isHidden = !connected
         let curve = adi2VolumeCurve
         adi2VolumeView.curve = curve
         if adi2CurveWindow.window?.isVisible == true {
             adi2CurveWindow.update(curve: curve, currentTenths: adi2Controller.activeState?.volumeTenths)
         }
-        adi2VolumeView.update(output: adi2Controller.activeOutput, state: adi2Controller.activeState)
+        adi2VolumeView.update(output: adi2Controller.activeOutput, state: adi2Controller.activeState,
+                              timedOut: adi2Controller.timedOut)
+        refreshVolumeKeys()
+    }
 
-        let enabled = adi2VolumeKeysEnabled
-        adi2VolumeKeysMenuItem.state = enabled ? .on : .off
-        if enabled, !volumeKeyTap.isRunning {
-            adi2VolumeKeysMenuItem.title = "用音量键控制 ADI-2 DAC（需要辅助功能权限）"
-            adi2VolumeKeysMenuItem.toolTip = "在系统设置 › 隐私与安全性 › 辅助功能中允许 LidAwake"
-        } else {
-            adi2VolumeKeysMenuItem.title = "用音量键控制 ADI-2 DAC"
-            adi2VolumeKeysMenuItem.toolTip = "ADI-2 DAC 是默认输出时，音量键直接调节 DAC 内部音量；按“ADI-2 音量曲线”一格一格调，按住 ⌥⇧ 微调"
+    private func refreshVolumeKeys() {
+        let requested = adi2VolumeKeysEnabled
+        let connected = adi2Controller.isConnected
+        let isDefault = DefaultOutputDevice.isADI2DAC()
+        // Even if the MIDI endpoints disappear, let the user see and fix a pending request.
+        adi2VolumeMenuItem.isHidden = !connected
+        adi2CurveMenuItem.isHidden = !connected
+        adi2VolumeKeysMenuItem.isHidden = !(connected || requested || isDefault)
+        adi2SeparatorItem.isHidden = adi2VolumeKeysMenuItem.isHidden
+
+        let now = ProcessInfo.processInfo.systemUptime
+        volumeKeyRestoration.prepareForRefresh(volumeKeyTap, at: now)
+        let status = VolumeKeyStatus.refresh(
+            requested: requested,
+            connected: connected,
+            defaultOutput: isDefault,
+            hasLevel: adi2Controller.activeState?.volumeTenths != nil,
+            timedOut: adi2Controller.timedOut,
+            tap: volumeKeyTap
+        )
+        volumeKeyRestoration.observe(status, at: now)
+        guard status != volumeKeyStatus else { return }
+        let previous = volumeKeyStatus
+        volumeKeyStatus = status
+        volumeLog.info("Volume keys: \(String(describing: status), privacy: .public)")
+        adi2VolumeKeysMenuItem.state = status.isRunning ? .on : .off
+        adi2VolumeKeysMenuItem.title = status.title
+        adi2VolumeKeysMenuItem.toolTip = status.detail
+        adi2VolumeKeysMenuItem.image = status.menuAction == .configure
+            ? NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "需要设置") : nil
+        volumeKeySetup?.update(status)
+        updateStatusButton()
+        if status.isRunning {
+            // A permission change can relaunch the entire app. The new process starts
+            // from .reading, so it never saw the previous process's .needsPermission.
+            if !previous.isRunning, let output = adi2Controller.activeOutput,
+               let state = adi2Controller.activeState, let level = state.volumeTenths {
+                let value = state.muted ? "已静音" : ADI2Volume.text(level)
+                volumeHUD.showNotice(title: state.locked ? "ADI-2 音量已锁定" : "ADI-2 音量键已连接",
+                                     detail: state.locked ? "请检查 DAC 的 Lock Volume" : "\(output.title) · \(value)",
+                                     success: !state.locked)
+            }
+            showedVolumeKeyHint = false
+        } else if previous.isRunning, status == .checkMIDI {
+            volumeHUD.showNotice(title: "ADI-2 暂无响应", detail: "检查 USB 连接和 MIDI Control", success: false)
+        } else if !showedVolumeKeyHint, status == .needsPermission || status == .failed {
+            // Also cover upgrades with an enabled preference but no working permission.
+            showedVolumeKeyHint = true
+            volumeHUD.showNotice(title: "ADI-2 音量键未启用", detail: "点菜单栏的 LidAwake 继续设置", success: false)
         }
     }
 
-    /// Returns true when the key belongs to the DAC; false hands it back to macOS unchanged.
-    private func handleVolumeKey(_ key: VolumeKey, isKeyDown: Bool, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard adi2VolumeKeysEnabled,
-              adi2Controller.isConnected,
-              let output = adi2Controller.activeOutput,
-              let state = adi2Controller.activeState,
-              let current = state.volumeTenths,
-              DefaultOutputDevice.isADI2DAC() else {
+    /// Check the route again at key time so switching outputs never changes the old device.
+    private func handleVolumeKey(_ event: VolumeKeyEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard adi2VolumeKeysEnabled, adi2Controller.isConnected,
+              adi2Controller.activeState?.volumeTenths != nil, DefaultOutputDevice.isADI2DAC() else {
             return false
         }
-        guard isKeyDown else { return true }
-
-        let curve = adi2VolumeCurve
-        let fine = modifiers.contains([.option, .shift])
-        switch key {
-        case .up where !state.locked:
-            adi2Controller.setVolume(curve.stepped(current, fine: fine, up: true), on: output)
-        case .down where !state.locked:
-            adi2Controller.setVolume(curve.stepped(current, fine: fine, up: false), on: output)
-        case .mute:
-            adi2Controller.setMuted(!state.muted, on: output)
-        default:
-            break
-        }
-        if let updated = adi2Controller.activeState {
-            volumeHUD.show(output: output, state: updated, curve: curve)
+        if event.isDown { volumeKeyRestoration = .finished }
+        if event.shouldAdjust {
+            adjustVolume(event.key, fine: modifiers.contains([.option, .shift]), showHUD: true)
         }
         return true
+    }
+
+    private func adjustVolume(_ key: VolumeKey, fine: Bool, showHUD: Bool) {
+        adi2Controller.adjust(key, fine: fine, curve: adi2VolumeCurve)
+        if showHUD { showCurrentVolume() }
+    }
+
+    private func showCurrentVolume() {
+        guard let output = adi2Controller.activeOutput, let state = adi2Controller.activeState else { return }
+        volumeHUD.show(output: output, state: state, curve: adi2VolumeCurve)
     }
 
     @objc private func retryHelperInstallation() {

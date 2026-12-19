@@ -256,6 +256,28 @@ enum BatteryTextFormatter {
 enum BatteryMenuBarIcon {
     private static let size = NSSize(width: 27, height: 18)
 
+    /// A desktop Mac has no battery to read. Keep the existing Sparkle badge.
+    static func desktop(showsUpdateBadge: Bool, appearance: NSAppearance?) -> NSImage? {
+        guard let symbol = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) else { return nil }
+        guard showsUpdateBadge else { return symbol }
+        return NSImage(size: size, flipped: false) { _ in
+            let draw = {
+                let rect = NSRect(x: 2, y: 1, width: 21, height: 16)
+                symbol.draw(in: rect)
+                NSColor.labelColor.setFill()
+                rect.fill(using: .sourceAtop)
+                drawUpdateBadge()
+            }
+            if let appearance {
+                appearance.performAsCurrentDrawingAppearance(draw)
+            } else {
+                draw()
+            }
+            return true
+        }
+    }
+
     // Geometry and state treatment adapted from Stats' MIT-licensed BatteryWidget.
     // See THIRD_PARTY_NOTICES.md and https://github.com/exelban/stats.
     /// Without a badge the icon stays a template image, so the menu bar tints it as before.

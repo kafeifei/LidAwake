@@ -2,9 +2,9 @@ import Foundation
 
 public enum LidAwakeProtocol {
     public static let helperVersion = 8
-    /// Build number of the last release before `helperVersion` changed. Clients older than
-    /// this get a gentle reminder instead of a silent relaunch into an administrator prompt.
-    /// Before releasing, raise it to the `VERSION` that first ships the current helper.
+    /// Oldest build that already ships the current `helperVersion`. Older clients get a gentle
+    /// reminder instead of a silent relaunch into an administrator prompt. Unreleased 0.3.1
+    /// builds already carry version 8. Raise this whenever `helperVersion` changes.
     public static let helperMinimumAutoupdateVersion = "0.3.1"
     public static let helperLabel = "com.kafeifei.LidAwake.helper"
 }

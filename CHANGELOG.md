@@ -2,15 +2,34 @@
 
 All notable changes to lidawake are documented in this file.
 
-## 0.3.0 - 2026-12-19
+## Unreleased
 
+- Fix a crash that made the menu bar app disappear after hours of use with network rates shown. Reuse one font instead of looking it up on every redraw.
+- Stop the dashboard from reopening when a click at the very top of the screen closes it.
+- Replace the manual one-shot battery session with an automatic post-unplug keep-awake grace period tied to the main “合盖运行” switch: defaults to 5 minutes after unplugging AC power, selectable from 关闭 / 5 / 10 / 15 / 30 minutes / 1 hour / 2 hours (capped at 2 hours), resets whenever AC power is reconnected, supports stopping the active countdown immediately, and bumps `LidAwakeHelper` to version 8.
+
+- Put whole-system watts and a load estimate at the top of the desktop panel. Show the power breakdown, temperatures, fan speeds and network history together. Keep the notebook and menu bar layouts intact.
+- Show the ADI-2 curve limit directly on the desktop volume card. Keep the hatched area outside the slider and use half-decibel steps for local arrow keys and wheel input.
+- Complete the Sparkle update strategy: show a red dot on the “…” button and a one-click update row in the dashboard footer when a gentle reminder is pending, expose “自动检查更新” alongside “自动安装更新” with menu-item validation, defer silent relaunch while the dashboard, ADI-2 curve window or a modal alert is open, mark helper-upgrade boundaries with `sparkle:minimumAutoupdateVersion` so incompatible updates prompt instead of restarting into an admin dialog, embed release notes from `CHANGELOG.md`, verify the generated `appcast.xml` Ed25519 signature and exact enclosure URL prefix in `Scripts/release.sh` and `Scripts/check.sh`, and switch both `SUFeedURL` (`https://lidawake.kaye.fly/appcast.xml`) and release archive URLs (`https://lidawake.kaye.fly/releases/v<version>/LidAwake-<version>.zip`) to Cloudflare R2 via `Scripts/upload-r2.sh` to avoid GitHub rate limits.
+
+- Restart the 30-second closed-lid battery grace period after each sleep so short background wakes cannot add up to a forced sleep request. Updating to helper version 7 requires administrator approval once.
+
+- Restore the whole-system wattage next to the power bar on MacBooks and keep the power summary above.
+- Show CPU and GPU temperatures and individual fan RPM gauges in the expanded dashboard. Read sensors only while the panel is open and keep the existing menu bar layout.
+- Round both ends of the menu bar indicators and each power segment. Count the rounded tips within each arc’s share of the ring.
 - Combine CPU and GPU in one menu bar ring. A full turn represents 100% combined load. Above that, both arcs shrink proportionally and deepen in color. The center shows memory usage by height and memory pressure by color.
-- Give the dashboard more space and move wattage below each dial. Keep battery charge separate in both menu bar styles, with the exact level available on hover and in the dashboard.
+- Align load, wattage and temperature in the CPU and GPU rows. Show used memory alongside its pressure color. Keep the ANE and whole-system wattages visible on both laptop and desktop layouts.
+- Place volume and sleep controls below the network graphs. Hide the fan row on fanless Macs and keep missing readings distinct from stopped fans.
+- Keep battery charge separate in both menu bar styles, with the exact level available on hover and in the dashboard.
 - Group live input and adapter rating under one plug icon. Keep separate readings for system draw and net battery power.
 - Move charge presets into one menu and combine sleep controls into one row. Hover for device names, memory capacity and detailed battery estimates.
 - Group the battery and monitoring controls on light surfaces, improve text contrast and show remaining runtime after unplugging at full charge.
 - Dismiss the dashboard and volume indicator on outside clicks without a global event tap. Keep controls, submenus and the volume curve shortcut interactive.
+
+## 0.3.0 - 2026-12-18
+
 - Use the display name **lidawake** in every language. The bundle ID, installation path, saved preferences and Sparkle feed remain unchanged.
+
 - Integrate Nano CPU, memory, GPU and network monitoring in a single configurable status item. Show usage gauges, power readings including ANE, system power and network history in a native popover.
 - Keep audio controls visible with or without an ADI-2. Use the default Core Audio output when the DAC is disconnected.
 - Keep separate battery, adapter rating, live input and system power readings and add a compact charge limit selector on supported laptops.

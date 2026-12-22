@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+import LidAwakeCore
 @testable import LidAwakeApp
 
 /// Exercise the native controls offscreen, with no MIDI device or privacy prompts.
@@ -51,7 +52,7 @@ final class ADI2VolumeViewTests: XCTestCase {
         XCTAssertTrue(slider.isEnabled)
         XCTAssertEqual(slider.doubleValue, view.curve.position(-430), accuracy: 0.0001)
         for title in ["降低音量", "提高音量", "静音"] {
-            let button = try XCTUnwrap(buttons.first { $0.toolTip == title })
+            let button = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == title })
             XCTAssertTrue(button.isEnabled)
             XCTAssertTrue(button.sendAction(button.action, to: button.target))
         }
@@ -59,7 +60,7 @@ final class ADI2VolumeViewTests: XCTestCase {
 
         view.update(output: .line, state: .init(volumeTenths: -430, muted: true, locked: true))
         XCTAssertFalse(slider.isEnabled)
-        XCTAssertEqual(buttons.filter(\.isEnabled).compactMap(\.toolTip), ["取消静音"])
+        XCTAssertEqual(buttons.filter(\.isEnabled).compactMap { $0.accessibilityLabel() }, ["取消静音"])
         view.update(output: nil, state: nil, timedOut: true)
         XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
         XCTAssertFalse(slider.isEnabled)
@@ -90,6 +91,42 @@ final class ADI2VolumeViewTests: XCTestCase {
     }
 
     @MainActor
+    func testOutputAndMuteShareOneControlAndLeaveRoomForLargeReadings() async throws {
+        _ = NSApplication.shared
+        let view = ADI2VolumeView()
+        let buttons = view.subviews.compactMap { $0 as? NSButton }
+        let mute = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "静音" })
+        let slider = try XCTUnwrap(view.subviews.compactMap { $0 as? NSSlider }.first)
+        let level = try XCTUnwrap(view.subviews.compactMap { $0 as? NSTextField }.first)
+        let down = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "降低音量" })
+        let up = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "提高音量" })
+        let controls = [mute, down, slider, up, level] as [NSView]
+        func verify() {
+            view.layoutSubtreeIfNeeded()
+            for (first, second) in zip(controls, controls.dropFirst()) {
+                XCTAssertLessThan(first.frame.maxX, second.frame.minX)
+            }
+            XCTAssertTrue(controls.allSatisfy { view.bounds.contains($0.frame) })
+            XCTAssertGreaterThan(slider.frame.width, 122)
+            XCTAssertLessThanOrEqual(level.intrinsicContentSize.width, level.frame.width)
+        }
+        for value in [-1145, -335, view.curve.ceilingTenths] {
+            view.update(output: .line, state: .init(volumeTenths: value))
+            verify()
+            XCTAssertEqual(mute.title, "ADI-2")
+            XCTAssertTrue(mute.toolTip?.contains(ADI2Output.line.title) == true)
+        }
+        for canAdjust in [true, false, true] {
+            view.update(system: .init(device: 2, name: "Speakers", level: canAdjust ? 1 : nil,
+                                      muted: false, canAdjust: canAdjust, canMute: true))
+            verify()
+            XCTAssertTrue(mute.title.isEmpty)
+            XCTAssertTrue(mute.toolTip?.contains("Speakers") == true)
+            XCTAssertEqual(level.stringValue, canAdjust ? "100%" : "固定音量")
+        }
+    }
+
+    @MainActor
     func testOnlyPlusAndMinusRepeatAndRowHasNoModePicker() async throws {
         _ = NSApplication.shared
         let row = ADI2VolumeView()
@@ -98,7 +135,7 @@ final class ADI2VolumeViewTests: XCTestCase {
         XCTAssertEqual(buttons.count, 3)
         XCTAssertTrue(buttons.allSatisfy { $0.menu == nil })
         for title in ["提高音量", "降低音量"] {
-            let button = try XCTUnwrap(buttons.first { $0.toolTip == title })
+            let button = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == title })
             XCTAssertTrue(button.isContinuous)
             let mask = button.sendAction(on: .periodic)
             XCTAssertEqual(mask, Int(NSEvent.EventTypeMask.periodic.rawValue))
@@ -108,7 +145,7 @@ final class ADI2VolumeViewTests: XCTestCase {
             XCTAssertEqual(delay, Float(VolumeKeyHold.delay), accuracy: 0.002)
             XCTAssertEqual(interval, Float(VolumeKeyHold.interval), accuracy: 0.002)
         }
-        let mute = try XCTUnwrap(buttons.first { $0.toolTip == "静音" })
+        let mute = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "静音" })
         XCTAssertFalse(mute.isContinuous)
     }
 

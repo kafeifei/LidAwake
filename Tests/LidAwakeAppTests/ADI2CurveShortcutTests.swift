@@ -85,7 +85,7 @@ final class ADI2CurveShortcutTests: XCTestCase {
         row.update(output: .phones, state: .init(volumeTenths: level, muted: true, locked: true))
         XCTAssertTrue(visible)
         XCTAssertTrue(row.subviews.contains { ($0 as? NSTextField)?.stringValue == "已静音" })
-        XCTAssertTrue(row.subviews.contains { ($0 as? NSTextField)?.stringValue == "已锁定" })
+        XCTAssertTrue(row.subviews.contains { ($0 as? NSButton)?.title == "已锁定" })
         row.update(output: .phones, state: nil, timedOut: true)
         XCTAssertFalse(visible)
         row.update(output: .line, state: .init(volumeTenths: level))

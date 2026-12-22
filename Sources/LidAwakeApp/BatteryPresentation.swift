@@ -232,26 +232,19 @@ enum BatteryTextFormatter {
         return "已接通电源，暂未充电"
     }
 
-    /// The clock is paired with the plug/bolt or battery symbol. The
-    /// complete description (including the target) stays available on hover.
-    static func timeLabel(for snapshot: BatterySnapshot, chargeLimit: Int?) -> String? {
-        let minutes: Int?
-        if !snapshot.isOnACPower {
-            minutes = snapshot.timeToEmptyMinutes
-        } else if snapshot.isCharging && !snapshot.isCharged {
-            minutes = BatteryChargeTimeEstimator.minutesToTarget(
-                currentPercentage: snapshot.percentage,
-                targetPercentage: min(max(chargeLimit ?? 100, 1), 100),
-                systemMinutesToFull: snapshot.timeToFullMinutes
-            )
-        } else {
-            return nil
+    static func status(for snapshot: BatterySnapshot, chargeLimit: Int?) -> String {
+        guard snapshot.isOnACPower else {
+            return snapshot.timeToEmptyMinutes.map { "剩余 \(duration($0))" } ?? "电池供电 · 正在估算"
         }
-        guard let minutes else { return "…" }
-        guard minutes > 0 else { return nil }
-        let h = minutes / 60, m = minutes % 60
-        if h == 0 { return "\(m)m" }
-        return m == 0 ? "\(h)h" : "\(h)h \(m)m"
+        let target = min(max(chargeLimit ?? 100, 1), 100)
+        if target < 100 && snapshot.percentage >= target { return "已达到充电上限" }
+        if snapshot.isCharged || snapshot.percentage >= 100 { return "电量已满" }
+        guard snapshot.isCharging else { return "已接通电源 · 未充电" }
+        guard let minutes = BatteryChargeTimeEstimator.minutesToTarget(
+            currentPercentage: snapshot.percentage, targetPercentage: target,
+            systemMinutesToFull: snapshot.timeToFullMinutes
+        ) else { return "充电中 · 正在估算" }
+        return "充电中 · 还需 \(duration(minutes))"
     }
 
     static func wattNumber(_ value: Double?, signed: Bool = false) -> String? {
@@ -415,67 +408,65 @@ private final class BatteryGaugeView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        NanoGauge.ring(center: NSPoint(x: bounds.midX, y: bounds.midY), radius: 11, width: 2.5,
+        let tint = mark.percentage == nil ? NanoStyle.secondary : (mark.isLow ? NanoStyle.low : NanoStyle.charging)
+        NanoGauge.ring(center: NSPoint(x: bounds.midX, y: bounds.midY), radius: 19.5, width: 4,
                        progress: CGFloat(mark.percentage ?? 0) / 100,
-                       color: mark.color, track: NanoStyle.track, flipped: true)
-        NanoStyle.drawSymbol(mark.symbol, in: bounds.insetBy(dx: 5.5, dy: 5.5),
-                             ink: mark.percentage == nil ? NanoStyle.secondary : mark.color)
+                       color: tint, track: NanoStyle.track, flipped: true)
+        NanoStyle.drawSymbol(mark.symbol, in: bounds.insetBy(dx: 10.5, dy: 10.5), ink: tint)
     }
 }
 
 final class BatterySummaryView: NSView {
-    private static let size = NSSize(width: NanoDashboard.contentWidth, height: 84)
-    private let gauge = BatteryGaugeView(frame: NSRect(x: 7, y: 3, width: 26, height: 26))
+    private static let size = NSSize(width: NanoDashboard.contentWidth, height: 126)
+    private let gauge = BatteryGaugeView(frame: NSRect(x: 11, y: 9, width: 43, height: 43))
     private let percentageLabel = NSTextField(labelWithString: "—")
-    private let clock = NSImageView()
-    private let estimateLabel = NSTextField(labelWithString: "正在读取电池…")
+    private let estimateLabel = NSTextField(labelWithString: "")
     private let inputIcon = NSImageView()
+    private let inputTitle = NSTextField(labelWithString: "电源输入")
     private let inputValue = NSTextField(labelWithString: "—")
     private let systemValue = NSTextField(labelWithString: "—")
     private let batteryValue = NSTextField(labelWithString: "—")
+    private let dividerX: [CGFloat] = [134, 234]
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { Self.size }
 
     init() {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
-        percentageLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+        percentageLabel.font = .monospacedDigitSystemFont(ofSize: 26, weight: .semibold)
         percentageLabel.textColor = NanoStyle.ink
-        percentageLabel.frame = NSRect(x: 38, y: 5, width: 59, height: 23)
-        clock.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
-        clock.contentTintColor = NanoStyle.secondary
-        clock.imageScaling = .scaleProportionallyUpOrDown
-        estimateLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        percentageLabel.frame = NSRect(x: 64, y: 4, width: 155, height: 32)
+        estimateLabel.font = .systemFont(ofSize: 12)
         estimateLabel.textColor = NanoStyle.secondary
+        estimateLabel.frame = NSRect(x: 64, y: 37, width: 170, height: 19)
+        estimateLabel.lineBreakMode = .byTruncatingTail
         addSubview(gauge)
         addSubview(percentageLabel)
-        addSubview(clock)
         addSubview(estimateLabel)
 
-        let columns: [(NSImageView, String, String?, NSTextField)] = [
-            (inputIcon, "powerplug", nil, inputValue),
-            (NSImageView(), "laptopcomputer", "电脑整机功率", systemValue),
-            (NSImageView(), "battery.75", "电池净功率，正值为充电，负值为放电", batteryValue),
-        ]
-        let width = bounds.width / CGFloat(columns.count)
-        for (index, column) in columns.enumerated() {
-            let (icon, symbol, hint, value) = column
-            let center = (width * (CGFloat(index) + 0.5)).rounded()
-            icon.frame = NSRect(x: center - 10, y: 43, width: 20, height: 16)
+        func column(_ x: CGFloat, _ width: CGFloat, _ icon: NSImageView, _ symbol: String,
+                    _ heading: NSTextField, _ value: NSTextField, _ hint: String?) {
+            icon.frame = NSRect(x: x, y: 70, width: 14, height: 15)
             icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
             icon.contentTintColor = NanoStyle.secondary
             icon.imageScaling = .scaleProportionallyUpOrDown
-            value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            heading.font = .systemFont(ofSize: 11.5)
+            heading.textColor = NanoStyle.secondary
+            heading.frame = NSRect(x: x + 17, y: 69, width: width - 17, height: 18)
+            value.font = .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
             value.textColor = NanoStyle.ink
-            value.alignment = .center
-            value.frame = NSRect(x: center - width / 2 + 2, y: 63, width: width - 4, height: 17)
-            for view in [icon, value] as [NSView] {
+            value.frame = NSRect(x: x - 2, y: 89, width: width, height: 22)
+            for view in [icon, heading, value] as [NSView] {
                 view.toolTip = hint
                 addSubview(view)
             }
         }
-
+        column(11, 119, inputIcon, "powerplug", inputTitle, inputValue, nil)
+        column(dividerX[0] + 17, 81, NSImageView(), "laptopcomputer", NSTextField(labelWithString: "整机功耗"),
+               systemValue, "电脑整机功率，与下方 Σ 相同")
+        column(dividerX[1] + 17, 88, NSImageView(), "battery.75", NSTextField(labelWithString: "电池净功率"),
+               batteryValue, "电池净功率，正值为充电，负值为放电")
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityChildren([])
@@ -484,25 +475,20 @@ final class BatterySummaryView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    private func reading(_ number: String?, in field: NSTextField, rating: Int? = nil) {
-        // Only the measured value gets emphasis. A rating on its own must
-        // never look like a live measurement.
-        let detail = rating.map { " / \($0) W" } ?? (number == nil ? "" : " W")
-        let text = (number ?? "—") + detail
-        guard field.stringValue != text else { return }
-        let value = NSMutableAttributedString(string: text, attributes: [
-            .foregroundColor: NanoStyle.ink,
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
-        ])
-        if !detail.isEmpty {
-            let length = detail.utf16.count
-            value.addAttributes([.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
-                                 .foregroundColor: NanoStyle.secondary],
-                                range: NSRange(location: value.length - length, length: length))
+    override func draw(_ dirtyRect: NSRect) {
+        NanoStyle.separator.setFill()
+        for x in dividerX {
+            NSRect(x: x, y: 73, width: NanoStyle.hairline(in: self), height: 33).fill()
         }
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        value.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: value.length))
+    }
+
+    private func reading(_ number: String?, in field: NSTextField, rating: Int? = nil) {
+        // A rating alone must never look like measured input.
+        let detail = rating.map { " / \($0) W" } ?? (number == nil ? "" : " W")
+        let digits = number ?? "—"
+        guard field.stringValue != digits + detail else { return }
+        let value = NSMutableAttributedString(attributedString: NanoStyle.text(digits, size: 16, weight: .semibold))
+        value.append(NanoStyle.text(detail, size: 12, color: NanoStyle.secondary))
         field.attributedStringValue = value
     }
 
@@ -514,19 +500,14 @@ final class BatterySummaryView: NSView {
         let estimate = snapshot.map {
             BatteryTextFormatter.estimate(for: $0, chargeLimit: chargeLimit)
         } ?? "正在读取电池…"
-        percentageLabel.frame.size.width = ceil(percentageLabel.intrinsicContentSize.width)
-        let left = percentageLabel.frame.maxX + 10
-        clock.frame = NSRect(x: left, y: 9, width: 13, height: 13)
-        estimateLabel.frame = NSRect(x: left + 16, y: 7, width: 73, height: 18)
-        let time = snapshot.flatMap { BatteryTextFormatter.timeLabel(for: $0, chargeLimit: chargeLimit) }
-        clock.isHidden = time == nil
-        estimateLabel.stringValue = time ?? ""
-        estimateLabel.isHidden = time == nil
-        for view in [gauge, percentageLabel, clock, estimateLabel] as [NSView] where view.toolTip != estimate {
+        estimateLabel.stringValue = snapshot.map {
+            BatteryTextFormatter.status(for: $0, chargeLimit: chargeLimit)
+        } ?? estimate
+        for view in [gauge, percentageLabel, estimateLabel] as [NSView] where view.toolTip != estimate {
             view.toolTip = estimate
         }
 
-        // The adapter and the SMC can still report the last sample after unplugging.
+        // The adapter and SMC can still report the last sample after unplugging.
         let external = snapshot.flatMap { $0.isOnACPower ? $0 : nil }
         let rating = external?.adapterCapacityWatts.flatMap { $0 > 0 ? $0 : nil }
         let input = BatteryTextFormatter.wattNumber(external?.externalInputWatts)
@@ -542,6 +523,7 @@ final class BatterySummaryView: NSView {
         if inputValue.toolTip != hint {
             inputValue.toolTip = hint
             inputIcon.toolTip = hint
+            inputTitle.toolTip = hint
         }
         reading(input, in: inputValue, rating: rating)
         reading(BatteryTextFormatter.wattNumber(snapshot?.systemLoadWatts), in: systemValue)

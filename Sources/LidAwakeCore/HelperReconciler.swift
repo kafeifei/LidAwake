@@ -8,8 +8,7 @@ public protocol HelperSystem: AnyObject {
     func batteryPercent() -> Int?
     func sleepDisabled() -> Bool?
     func clamshellClosed() -> Bool?
-    /// Seconds spent awake since boot. It must stand still while the Mac sleeps.
-    func awakeUptime() -> TimeInterval
+    func wakeSample() -> WakeSample
     /// Returns nil on success, otherwise the failure output.
     func setSleepDisabled(_ disabled: Bool) -> String?
     /// Puts the Mac to sleep right away. Returns nil on success, otherwise the failure output.
@@ -21,20 +20,48 @@ public struct HelperReconcileOutcome: Equatable, Sendable {
     public let mode: HelperMode
     public let powerSource: DetectedPowerSource
     public let sleepDisabled: Bool?
-    /// Expiry of the active battery session; nil when no session is running.
+    public let unplugAwakeMinutes: Int
+    /// Expiry of the active unplug grace countdown; nil when no countdown is running.
     public let batteryAwakeUntil: Date?
     public let batteryAwakeStopReason: BatteryAwakeStopReason?
     public let requestedSleep: Bool
     public let detail: String?
 }
 
+/// The raw clocks advance together except during sleep. Bracket the uptime read
+/// to bound their offset even when the thread is preempted between reads.
+public struct WakeSample {
+    let uptime: TimeInterval
+    let sleepOffset: ClosedRange<Int64>
+
+    // A read spanning a millisecond or more may itself include sleep or preemption.
+    var isReliable: Bool {
+        sleepOffset.upperBound - sleepOffset.lowerBound < 1_000_000
+    }
+
+    init(uptimeNS: UInt64, continuousBeforeNS: UInt64, continuousAfterNS: UInt64) {
+        uptime = TimeInterval(uptimeNS) / 1e9
+        // Allow for rounding when Darwin converts hardware ticks to nanoseconds.
+        let lower = Int64(continuousBeforeNS) - Int64(uptimeNS) - 1
+        let upper = Int64(continuousAfterNS) - Int64(uptimeNS) + 1
+        sleepOffset = lower...upper
+    }
+
+    public static func current() -> Self {
+        let before = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let after = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        return Self(uptimeNS: uptime, continuousBeforeNS: before, continuousAfterNS: after)
+    }
+}
+
 /// Decides when the helper has to put the Mac to sleep by hand because it is still awake
 /// with the lid shut on battery. The grace period leaves room for macOS to sleep on its own
-/// and for short background wakes to finish; `awakeUptime` must not advance during sleep.
+/// and for short background wakes to finish.
 public struct LidClosedSleepEnforcer {
     public let graceSeconds: TimeInterval
 
-    private var pendingSince: TimeInterval?
+    private var pendingSince: WakeSample?
 
     public init(graceSeconds: TimeInterval = 30) {
         self.graceSeconds = max(0, graceSeconds)
@@ -44,9 +71,9 @@ public struct LidClosedSleepEnforcer {
         powerSource: DetectedPowerSource,
         sleepDisabled: Bool?,
         clamshellClosed: Bool?,
-        awakeUptime: TimeInterval
+        sample: WakeSample
     ) -> Bool {
-        guard LidAwakePolicy.shouldSleepWithLidClosed(
+        guard sample.isReliable, LidAwakePolicy.shouldSleepWithLidClosed(
             powerSource: powerSource,
             sleepDisabled: sleepDisabled,
             clamshellClosed: clamshellClosed
@@ -55,14 +82,15 @@ public struct LidClosedSleepEnforcer {
             return false
         }
 
-        guard let since = pendingSince else {
-            pendingSince = awakeUptime
+        // A sleep and DarkWake can both happen between passes, without a notification.
+        guard let since = pendingSince, since.sleepOffset.overlaps(sample.sleepOffset) else {
+            pendingSince = sample
             return graceSeconds == 0
         }
 
-        guard awakeUptime - since >= graceSeconds else { return false }
+        guard sample.uptime - since.uptime >= graceSeconds else { return false }
         // Restart the window so a request that did not take effect is retried, not spammed.
-        pendingSince = awakeUptime
+        pendingSince = sample
         return true
     }
 }
@@ -71,9 +99,7 @@ public struct LidClosedSleepEnforcer {
 /// Mac is not left awake behind a shut lid. It runs on every power event and on a timer, and
 /// every pass judges the current state from scratch, so a missed event is caught by the next.
 public struct HelperReconciler {
-    /// Expiry of a session that already ended on low battery. Recharging above the
-    /// threshold must not resurrect it; only a newly configured expiry starts a session.
-    private var lowBatteryStoppedUntil: Date?
+    private var unplugTracker = UnplugAwakeTracker()
     private var lidClosedSleepEnforcer: LidClosedSleepEnforcer
 
     public init(lidClosedGraceSeconds: TimeInterval = 30) {
@@ -88,33 +114,20 @@ public struct HelperReconciler {
         let powerSource = system.powerSource()
         let batteryPercent = system.batteryPercent()
 
-        if lowBatteryStoppedUntil != configuration.batteryAwakeUntil {
-            lowBatteryStoppedUntil = nil
-        }
-
-        let sessionActive = lowBatteryStoppedUntil == nil && LidAwakePolicy.batteryAwakeSessionIsActive(
-            until: configuration.batteryAwakeUntil,
+        let decision = unplugTracker.evaluate(
+            powerSource: powerSource,
+            policyEnabled: configuration.enabled,
+            unplugAwakeMinutes: configuration.unplugAwakeMinutes,
+            cancelToken: configuration.unplugAwakeCancelToken,
             batteryPercent: batteryPercent,
-            minimumPercent: configuration.batteryAwakeMinimumPercent,
+            minimumBatteryPercent: configuration.batteryAwakeMinimumPercent,
             now: now
         )
 
-        var stopReason: BatteryAwakeStopReason?
-        if let until = configuration.batteryAwakeUntil, !sessionActive {
-            stopReason = until <= now ? .expired : .lowBattery
-            if stopReason == .lowBattery {
-                lowBatteryStoppedUntil = until
-            }
-        }
-
-        let desiredSleepDisabled = LidAwakePolicy.shouldDisableSleep(
-            for: powerSource,
-            policyEnabled: configuration.enabled,
-            batteryAwakeSessionActive: sessionActive
-        )
+        let desiredSleepDisabled = decision.shouldDisableSleep
         var currentSleepDisabled = system.sleepDisabled()
         var detail: String?
-        if stopReason == .lowBattery {
+        if decision.stopReason == .lowBattery {
             detail = "battery awake stopped: low battery"
         }
 
@@ -138,7 +151,7 @@ public struct HelperReconciler {
             powerSource: powerSource,
             sleepDisabled: currentSleepDisabled,
             clamshellClosed: system.clamshellClosed(),
-            awakeUptime: system.awakeUptime()
+            sample: system.wakeSample()
         ) {
             requestedSleep = true
             detail = system.requestSleep().map {
@@ -159,8 +172,9 @@ public struct HelperReconciler {
             mode: mode,
             powerSource: powerSource,
             sleepDisabled: currentSleepDisabled,
-            batteryAwakeUntil: sessionActive ? configuration.batteryAwakeUntil : nil,
-            batteryAwakeStopReason: stopReason,
+            unplugAwakeMinutes: configuration.unplugAwakeMinutes,
+            batteryAwakeUntil: decision.activeUntil,
+            batteryAwakeStopReason: decision.stopReason,
             requestedSleep: requestedSleep,
             detail: detail
         )

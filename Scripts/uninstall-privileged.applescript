@@ -5,6 +5,7 @@ on run argv
     set supportPath to quoted form of "/Library/Application Support/LidAwake"
     set commandText to "set -e; " & ¬
         "/bin/launchctl bootout system/com.kafeifei.LidAwake.helper >/dev/null 2>&1 || true; " & ¬
+        "i=0; while /bin/launchctl print system/com.kafeifei.LidAwake.helper >/dev/null 2>&1 && [ $i -lt 50 ]; do /bin/sleep 0.1; i=$((i + 1)); done; " & ¬
         "/usr/bin/pmset disablesleep 0; " & ¬
         "/bin/rm -f " & helperPath & " " & daemonPath & " " & statusPath & "; " & ¬
         "/bin/rmdir " & supportPath & " >/dev/null 2>&1 || true"

@@ -28,13 +28,15 @@ struct NanoSnapshot: Equatable {
     var memory: MemoryStats?
     var gpu: Double?
     var network: NetworkThroughput?
+    var thermal: ThermalSnapshot?
 }
 
 /// State is confined to the sampler queue. A visibility change can land just
 /// before a timer tick, so keep a minimum sample interval for each metric.
 final class NanoMonitor {
     lazy var power = ChipPowerReader()
-    lazy var desktopSensor = SystemPowerSensor()
+    lazy var sensor = SystemPowerSensor()
+    lazy var thermal = ThermalMonitor(source: sensor)
     private let cpu = CPUMonitor()
     private let memory = MemoryMonitor()
     private let gpu = GPUMonitor()
@@ -43,6 +45,7 @@ final class NanoMonitor {
     private var latest = NanoSnapshot()
 
     func sample(_ visible: Set<NanoMetric>, menuOpen: Bool, now: TimeInterval) -> NanoSnapshot {
+        latest.thermal = menuOpen ? thermal.sample(now: now) : nil
         for metric in NanoMetric.allCases {
             guard visible.contains(metric) else {
                 guard lastRead.removeValue(forKey: metric) != nil else { continue }

@@ -75,11 +75,11 @@ final class NanoAppearanceTests: XCTestCase {
             view.update(with: battery, chargeLimit: 80)
             let fields = view.subviews.compactMap { $0 as? NSTextField }
             let levelLabel = try XCTUnwrap(fields.first { $0.stringValue == "\(level)%" })
-            let estimate = try XCTUnwrap(fields.first { $0.stringValue == "11h 59m" })
+            let estimate = try XCTUnwrap(fields.first { $0.stringValue == "剩余 11 小时 59 分钟" })
             XCTAssertEqual(estimate.toolTip, "预计还可使用 11 小时 59 分钟")
             XCTAssertTrue(view.accessibilityLabel()?.contains("预计还可使用 11 小时 59 分钟") == true)
-            XCTAssertLessThan(estimate.frame.maxX, 196)
-            XCTAssertLessThan(levelLabel.frame.maxX, estimate.frame.minX)
+            XCTAssertLessThanOrEqual(estimate.frame.maxX, view.bounds.maxX - 110)
+            XCTAssertLessThan(levelLabel.frame.maxY, estimate.frame.minY)
             XCTAssertTrue(fields.allSatisfy { view.bounds.contains($0.frame) })
             XCTAssertLessThanOrEqual(estimate.intrinsicContentSize.width, estimate.frame.width)
             XCTAssertTrue(view.accessibilityLabel()?.contains("电池净功率 -113.2 W") == true)
@@ -113,28 +113,69 @@ final class NanoAppearanceTests: XCTestCase {
     }
 
     @MainActor
+    func testPopoverReceivesRecoveryEvenIfItsViewWasAlreadyResized() async {
+        _ = NSApplication.shared
+        let panel = NanoDashboard(battery: nil, limit: nil, volume: ADI2VolumeView())
+        let normal = panel.frame.size
+        var sizes: [NSSize] = []
+        panel.onSizeChange = { sizes.append($0) }
+        panel.showState("连接失败", color: .systemRed, displayError: true)
+        let expanded = panel.frame.size
+        XCTAssertEqual(expanded.height, normal.height + 22)
+        panel.showState("后台服务无响应", color: .systemRed, displayError: true)
+        panel.setFrameSize(normal)
+        panel.showState("正常", color: NanoStyle.cpu)
+        panel.showState("正常", color: NanoStyle.cpu)
+        XCTAssertEqual(sizes, [expanded, normal])
+    }
+
+    @MainActor
     func testToolbarShowsDurationOnlyWhenTimedAndPreservesErrors() async throws {
         _ = NSApplication.shared
         let panel = NanoDashboard(battery: BatterySummaryView(), limit: nil, volume: ADI2VolumeView())
         let normal = panel.frame.height
-        XCTAssertLessThan(normal, 400)
+        XCTAssertEqual(panel.frame.size, NSSize(width: 366, height: 502))
         panel.showState("已接通电源 · 合盖保持运行", color: NanoStyle.cpu)
         let fields = panel.subviews.compactMap { $0 as? NSTextField }
         XCTAssertEqual(fields.filter { !$0.isHidden }.map(\.stringValue), ["合盖运行"])
-        XCTAssertEqual(panel.policy.accessibilityLabel(), "插电时合盖保持运行")
+        XCTAssertEqual(panel.policy.accessibilityLabel(), "合盖保持运行")
         XCTAssertTrue(panel.policy.accessibilityHelp()?.contains("已接通电源") == true)
         XCTAssertNotNil(panel.session.image)
-        XCTAssertTrue(panel.session.title.isEmpty)
+        XCTAssertEqual(panel.session.title, "5m")
         XCTAssertFalse(panel.sessionActive)
-        panel.updateSession(minutes: 28)
+        XCTAssertFalse(panel.session.isBordered)
+        XCTAssertTrue(panel.session.toolTip?.contains("电池下继续运行 5 分钟") == true)
+        panel.updateSession(minutes: nil, configuredMinutes: 60, policyEnabled: true)
+        XCTAssertEqual(panel.session.title, "1h")
+        XCTAssertFalse(panel.sessionActive)
+        XCTAssertFalse(panel.session.isBordered)
+        panel.updateSession(minutes: nil, configuredMinutes: 120, policyEnabled: true)
+        XCTAssertEqual(panel.session.title, "2h")
+        panel.updateSession(minutes: 28, configuredMinutes: 30, policyEnabled: true)
         XCTAssertTrue(panel.sessionActive)
+        XCTAssertTrue(panel.session.isBordered)
         XCTAssertEqual(panel.session.title, "28m")
         XCTAssertTrue(panel.session.toolTip?.contains("剩余 28 分钟") == true)
-        panel.updateSession(minutes: 0)
+        XCTAssertTrue(panel.session.toolTip?.contains("30 分钟") == true)
+        panel.updateSession(minutes: 119, configuredMinutes: 120, policyEnabled: true)
+        XCTAssertEqual(panel.session.title, "1h59m")
+        panel.updateSession(minutes: 0, configuredMinutes: 5, policyEnabled: true)
         XCTAssertEqual(panel.session.title, "<1m")
-        panel.updateSession(minutes: nil)
+        panel.updateSession(minutes: nil, configuredMinutes: 0, policyEnabled: true)
         XCTAssertTrue(panel.session.title.isEmpty)
         XCTAssertFalse(panel.sessionActive)
+        XCTAssertTrue(panel.session.toolTip?.contains("关闭") == true)
+        panel.updateSession(minutes: nil, configuredMinutes: 15, policyEnabled: false)
+        XCTAssertEqual(panel.session.title, "15m")
+        XCTAssertTrue(panel.session.toolTip?.contains("15 分钟") == true)
+        XCTAssertTrue(panel.session.toolTip?.contains("需开启合盖运行") == true)
+        panel.updateSession(minutes: nil, configuredMinutes: 5, policyEnabled: true)
+        XCTAssertEqual(panel.session.title, "5m")
+        XCTAssertFalse(panel.sessionActive)
+        var cancelled = false
+        panel.onCancel = { cancelled = true }
+        panel.cancelOperation(nil)
+        XCTAssertTrue(cancelled)
         panel.statusDetail = "25 秒未更新"
         panel.showState("后台服务无响应", color: .systemRed, displayError: true)
         let alert = try XCTUnwrap(fields.first { $0.stringValue == "后台服务无响应" })
@@ -156,46 +197,85 @@ final class NanoAppearanceTests: XCTestCase {
         let battery = BatterySummaryView()
         let volume = ADI2VolumeView()
         let panel = NanoDashboard(battery: battery, limit: nil, volume: volume)
-        for row in [battery, volume, panel.meters] as [NSView] {
-            XCTAssertGreaterThanOrEqual(row.frame.minX, 16)
+        for row in [battery, panel.meters, volume] as [NSView] {
+            XCTAssertGreaterThanOrEqual(row.frame.minX, 11)
             XCTAssertEqual(row.frame.midX, panel.bounds.midX)
-            XCTAssertEqual(row.frame.width, NanoDashboard.contentWidth)
+            XCTAssertTrue(panel.bounds.contains(row.frame))
         }
-        XCTAssertGreaterThanOrEqual(volume.frame.minY - battery.frame.maxY, 20)
-        XCTAssertGreaterThanOrEqual(panel.meters.frame.minY - volume.frame.maxY, 20)
-        XCTAssertGreaterThanOrEqual(panel.display.frame.minY - panel.meters.frame.maxY, 20)
-        for remaining in [nil, 100, 1, 0, nil] as [Int?] {
-            panel.updateSession(minutes: remaining)
+        XCTAssertEqual(panel.meters.frame.minY, battery.frame.maxY)
+        XCTAssertGreaterThan(volume.frame.minY, panel.meters.frame.maxY)
+        XCTAssertGreaterThan(panel.display.frame.minY, volume.frame.maxY)
+        for configured in [0, 5, 30, 60, 120] {
+            panel.updateSession(minutes: nil, configuredMinutes: configured, policyEnabled: true)
             let controls = [panel.policy, panel.session, panel.display, panel.more] as [NSView]
             for (left, right) in zip(controls, controls.dropFirst()) {
                 XCTAssertGreaterThanOrEqual(right.frame.minX - left.frame.maxX, 8)
             }
             XCTAssertTrue(controls.allSatisfy { panel.bounds.contains($0.frame) })
-            if remaining == nil {
+            if configured == 0 {
                 XCTAssertEqual(panel.display.frame.midX - panel.session.frame.midX,
                                panel.more.frame.midX - panel.display.frame.midX)
+            }
+        }
+        for remaining in [120, 119, 1, 0] {
+            panel.updateSession(minutes: remaining, configuredMinutes: 120, policyEnabled: true)
+            let controls = [panel.policy, panel.session, panel.display, panel.more] as [NSView]
+            for (left, right) in zip(controls, controls.dropFirst()) {
+                XCTAssertGreaterThanOrEqual(right.frame.minX - left.frame.maxX, 8)
+            }
+            XCTAssertTrue(controls.allSatisfy { panel.bounds.contains($0.frame) })
+        }
+    }
+
+    @MainActor
+    func testPowerBarShowsChangingSystemTotalWithAndWithoutBattery() async throws {
+        _ = NSApplication.shared
+        let laptop = NanoDashboard(battery: BatterySummaryView(), limit: nil, volume: ADI2VolumeView())
+        let desktop = NanoDashboard(battery: nil, limit: nil, volume: ADI2VolumeView())
+        // The footer total on a laptop becomes the main reading on a desktop.
+        // Check only the visible number, independently of the bar and tooltip.
+        func totalLabel(_ meters: NanoMetersView, _ watts: Double?, _ appearance: NSAppearance) throws -> Data {
+            meters.update(snapshot: NanoSnapshot(), power: ChipPower(), systemWatts: watts)
+            let area = meters.rows.desktop ? NSRect(x: 0, y: 35, width: 204, height: 44)
+                : NSRect(x: meters.bounds.width - 87, y: meters.rows.power.midY - 12, width: 87, height: 24)
+            let pixels = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(area.width), pixelsHigh: Int(area.height), bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: pixels))
+            NSGraphicsContext.current = context
+            context.cgContext.translateBy(x: -area.minX, y: -area.minY)
+            appearance.performAsCurrentDrawingAppearance { meters.draw(meters.bounds) }
+            return try XCTUnwrap(pixels.representation(using: .png, properties: [:]))
+        }
+        for mode in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: mode))
+            for meters in [laptop.meters, desktop.meters] {
+                var labels = Set<Data>()
+                for watts in [nil, 0.0, 18.7, 63.4, 130.5] {
+                    let label = try totalLabel(meters, watts, appearance)
+                    XCTAssertTrue(labels.insert(label).inserted)
+                }
             }
         }
     }
 
     @MainActor
-    func testPowerIsNotDuplicatedAndMeterDetailsRemainAvailable() async throws {
+    func testMeterDetailsRemainAvailable() async throws {
         _ = NSApplication.shared
-        let laptop = NanoDashboard(battery: BatterySummaryView(), limit: nil, volume: ADI2VolumeView())
-        let desktop = NanoDashboard(battery: nil, limit: nil, volume: ADI2VolumeView())
-        XCTAssertFalse(laptop.meters.showsTotal)
-        XCTAssertTrue(desktop.meters.showsTotal)
-        let meters = laptop.meters
+        let meters = NanoMetersView()
         let ram = MemoryStats(totalBytes: 48 << 30, usedBytes: 26 << 30)
         meters.update(snapshot: NanoSnapshot(cpu: 27, memory: ram, gpu: 16),
                       power: ChipPower(cpu: 5.2, gpu: 2.1, memory: 1.6, ane: 0.3), systemWatts: 18.7)
         func help(_ x: CGFloat, _ y: CGFloat) -> String {
             meters.view(meters, stringForToolTip: 0, point: NSPoint(x: x, y: y), userData: nil)
         }
-        XCTAssertTrue(help(25, 40).contains("CPU 27%"))
-        XCTAssertTrue(help(146, 40).contains("内存 26 / 48 GB"))
-        XCTAssertTrue(help(265, 40).contains("GPU 16%"))
-        XCTAssertTrue(help(150, meters.bounds.height - 51).contains("系统总计 18.7 W"))
+        XCTAssertTrue(help(25, 24).contains("CPU 27%"))
+        XCTAssertTrue(help(146, 94).contains("内存 26 / 48 GB"))
+        XCTAssertTrue(help(265, 59).contains("GPU 16%"))
+        XCTAssertTrue(help(150, 136).contains("系统总计 18.7 W"))
         XCTAssertTrue(help(120, meters.bounds.height - 16).contains("下载"))
     }
 
@@ -212,7 +292,7 @@ final class NanoAppearanceTests: XCTestCase {
                                  muted: false, canAdjust: true, canMute: true))
         row.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(slider.frame.width, dacFrame.width)
-        XCTAssertEqual(slider.frame.maxX, dacFrame.maxX)
+        XCTAssertGreaterThan(slider.frame.maxX, dacFrame.maxX)
         XCTAssertTrue(slider.toolTip?.contains("MacBook Pro 扬声器") == true)
         XCTAssertTrue(slider.accessibilityLabel()?.contains("MacBook Pro 扬声器") == true)
         let fields = row.subviews.compactMap { $0 as? NSTextField }
@@ -220,14 +300,15 @@ final class NanoAppearanceTests: XCTestCase {
         row.update(output: .phones, state: .init(volumeTenths: -335))
         row.layoutSubtreeIfNeeded()
         XCTAssertEqual(slider.frame, dacFrame)
-        XCTAssertTrue(fields.contains { !$0.isHidden && $0.stringValue == "ADI-2" })
+        XCTAssertTrue(row.subviews.contains { ($0 as? NSButton)?.title == "ADI-2" })
     }
 
     @MainActor
     func testDACSimplificationStillIdentifiesEveryOutput() async throws {
         _ = NSApplication.shared
         let row = ADI2VolumeView()
-        let icon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.first)
+        let icon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "静音" })
         var symbols = Set<Data>()
         for output in ADI2Output.allCases {
             row.update(output: output, state: .init(volumeTenths: -335))
@@ -235,5 +316,50 @@ final class NanoAppearanceTests: XCTestCase {
             symbols.insert(try XCTUnwrap(icon.image?.tiffRepresentation))
         }
         XCTAssertEqual(symbols.count, ADI2Output.allCases.count)
+    }
+
+    @MainActor
+    func testUnplugAwakeMenuStatesAndCustomValue() async throws {
+        _ = NSApplication.shared
+        let target = NSObject()
+        let select = #selector(getter: NSObject.description)
+        let cancel = #selector(getter: NSObject.debugDescription)
+
+        let idleMenu = UnplugAwakeMenu.build(
+            configuredMinutes: 5,
+            isCountdownActive: false,
+            remainingMinutes: nil,
+            target: target,
+            selectAction: select,
+            cancelAction: cancel
+        )
+        XCTAssertEqual(idleMenu.items.first?.title, "电池下继续运行 5 分钟")
+        XCTAssertNil(idleMenu.item(withTitle: "立即停止本次维持"))
+        XCTAssertEqual(idleMenu.item(withTitle: "5 分钟")?.state, .on)
+        XCTAssertEqual(idleMenu.item(withTitle: "2 小时")?.tag, 120)
+        XCTAssertTrue(idleMenu.items.filter { $0.action == select }.allSatisfy { $0.tag <= 120 })
+
+        let offMenu = UnplugAwakeMenu.build(
+            configuredMinutes: 0,
+            isCountdownActive: false,
+            remainingMinutes: nil,
+            target: target,
+            selectAction: select,
+            cancelAction: cancel
+        )
+        XCTAssertEqual(offMenu.items.first?.title, "电池下继续运行 · 关闭")
+
+        let activeMenu = UnplugAwakeMenu.build(
+            configuredMinutes: 45,
+            isCountdownActive: true,
+            remainingMinutes: 4,
+            target: target,
+            selectAction: select,
+            cancelAction: cancel
+        )
+        XCTAssertEqual(activeMenu.items.first?.title, "电池下继续运行 · 剩余 4 分钟")
+        XCTAssertNotNil(activeMenu.item(withTitle: "立即停止本次维持"))
+        XCTAssertEqual(activeMenu.item(withTitle: "45 分钟")?.state, .on)
+        XCTAssertEqual(activeMenu.item(withTitle: "45 分钟")?.tag, 45)
     }
 }

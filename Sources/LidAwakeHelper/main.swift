@@ -91,6 +91,7 @@ private final class PowerMonitor: HelperSystem {
     private let statusWriter = StatusWriter()
     private var notificationSource: CFRunLoopSource?
     private var timer: Timer?
+    private var graceExpiryTimer: Timer?
     private var terminationSources: [DispatchSourceSignal] = []
     private var isReconciling = false
     private var reconciler = HelperReconciler()
@@ -114,12 +115,14 @@ private final class PowerMonitor: HelperSystem {
             exit(EXIT_FAILURE)
         }
 
+        let initialConfiguration = readConfiguration()
         statusWriter.write(HelperStatus(
             version: HelperConstants.version,
-            policyEnabled: readConfiguration().enabled,
+            policyEnabled: initialConfiguration.enabled,
             mode: .starting,
             powerSource: .unknown,
             sleepDisabled: readSleepDisabled(),
+            unplugAwakeMinutes: initialConfiguration.unplugAwakeMinutes,
             updatedAt: Date(),
             trigger: "process-start"
         ))
@@ -142,13 +145,15 @@ private final class PowerMonitor: HelperSystem {
             let monitor = Unmanaged<PowerMonitor>.fromOpaque(context).takeUnretainedValue()
             monitor.reconcile(trigger: "power-source-event")
         }, context) else {
+            let configuration = readConfiguration()
             statusWriter.write(HelperStatus(
                 version: HelperConstants.version,
-                policyEnabled: readConfiguration().enabled,
+                policyEnabled: configuration.enabled,
                 mode: .error,
                 powerSource: .unknown,
                 sleepDisabled: readSleepDisabled(),
                 batteryFlow: .unknown,
+                unplugAwakeMinutes: configuration.unplugAwakeMinutes,
                 updatedAt: Date(),
                 trigger: "startup",
                 detail: "unable to subscribe to power source events; timer fallback remains active"
@@ -190,8 +195,24 @@ private final class PowerMonitor: HelperSystem {
     }
 
     private func restoreDefaultAndExit() {
+        graceExpiryTimer?.invalidate()
+        graceExpiryTimer = nil
         _ = setSleepDisabled(false)
         exit(EXIT_SUCCESS)
+    }
+
+    private func scheduleGraceExpiryTimer(until deadline: Date?, now: Date) {
+        graceExpiryTimer?.invalidate()
+        graceExpiryTimer = nil
+        guard let deadline else { return }
+        let interval = max(0.05, deadline.timeIntervalSince(now) + 0.05)
+        let expiryTimer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            self?.graceExpiryTimer = nil
+            self?.reconcile(trigger: "grace-expired")
+        }
+        expiryTimer.tolerance = 0.2
+        RunLoop.main.add(expiryTimer, forMode: .common)
+        graceExpiryTimer = expiryTimer
     }
 
     private func reconcile(trigger: String) {
@@ -199,11 +220,13 @@ private final class PowerMonitor: HelperSystem {
         isReconciling = true
         defer { isReconciling = false }
 
+        let now = Date()
         let outcome = reconciler.reconcile(
             system: self,
             configuration: readConfiguration(),
-            now: Date()
+            now: now
         )
+        scheduleGraceExpiryTimer(until: outcome.batteryAwakeUntil, now: now)
         let telemetry = readPowerTelemetry(powerSource: outcome.powerSource)
 
         statusWriter.write(HelperStatus(
@@ -215,6 +238,7 @@ private final class PowerMonitor: HelperSystem {
             adapterWatts: telemetry.adapterWatts,
             batteryWatts: telemetry.batteryWatts,
             batteryFlow: telemetry.batteryFlow,
+            unplugAwakeMinutes: outcome.unplugAwakeMinutes,
             batteryAwakeUntil: outcome.batteryAwakeUntil,
             batteryAwakeStopReason: outcome.batteryAwakeStopReason,
             updatedAt: Date(),
@@ -244,10 +268,7 @@ private final class PowerMonitor: HelperSystem {
         )?.takeRetainedValue() as? Bool
     }
 
-    func awakeUptime() -> TimeInterval {
-        // CLOCK_UPTIME_RAW stops while the Mac sleeps.
-        TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
-    }
+    func wakeSample() -> WakeSample { .current() }
 
     func setSleepDisabled(_ disabled: Bool) -> String? {
         let result = runner.run(HelperConstants.pmsetPath, arguments: ["disablesleep", disabled ? "1" : "0"])

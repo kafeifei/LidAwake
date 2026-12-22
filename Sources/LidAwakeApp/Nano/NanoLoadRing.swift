@@ -30,46 +30,31 @@ struct NanoLoadRing {
 
     /// The status image is unflipped. Both arcs start at six o'clock.
     func draw(at center: NSPoint, showsProcessors: Bool, memory: NanoBar.Gauge?) {
-        let track = NSColor.labelColor.withAlphaComponent(0.17)
-        let radius: CGFloat = 7.8
-        let thickness: CGFloat = 2.4
-        func circle(_ r: CGFloat) -> NSBezierPath {
-            NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r))
-        }
-        func arc(_ fraction: CGFloat, clockwise: Bool, color: NSColor) {
-            guard fraction > 0 else { return }
-            let path = NSBezierPath()
-            path.appendArc(withCenter: center, radius: radius, startAngle: 270,
-                           endAngle: 270 + (clockwise ? -360 : 360) * fraction, clockwise: clockwise)
-            path.lineWidth = thickness
-            path.lineCapStyle = .butt
-            color.setStroke()
-            path.stroke()
-        }
-
         if showsProcessors {
-            // Draw one continuous stroke under the join when full. Two
-            // independently antialiased ends can otherwise leave a light gap.
-            let background = circle(radius)
-            background.lineWidth = thickness
-            (isFull ? (gpuFraction == 0 ? cpuColor : gpuColor) : track).setStroke()
-            background.stroke()
-            if !isFull { arc(gpuFraction, clockwise: false, color: gpuColor) }
-            if cpuFraction < 1 { arc(cpuFraction, clockwise: true, color: cpuColor) }
+            func stroke(_ sweep: CGFloat, _ color: NSColor) {
+                NanoGauge.arc(center: center, radius: 7.8, width: 2.4,
+                              start: 270, sweep: sweep, color: color)
+            }
+            if !isFull { stroke(360, NSColor.labelColor.withAlphaComponent(0.17)) }
+            stroke(-360 * cpuFraction, cpuColor)
+            stroke(360 * gpuFraction, gpuColor)
         }
 
         guard let memory else { return }
-        let disc = circle(showsProcessors ? 4.65 : 8)
+        let radius: CGFloat = showsProcessors ? 4.65 : 8
+        let disc = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                               width: 2 * radius, height: 2 * radius))
         // A faint tint keeps the pressure state legible even at low usage.
         memory.color.withAlphaComponent(0.21).setFill()
         disc.fill()
         guard let level = memory.value, level > 0 else { return }
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        disc.addClip()
-        var fill = disc.bounds
-        fill.size.height *= CGFloat(level) / 100
         memory.color.setFill()
-        fill.fill()
+        if level >= 100 {
+            disc.fill()
+        } else {
+            let height = 2 * radius * CGFloat(level) / 100
+            NanoGauge.discFill(center: center, radius: radius, height: height,
+                               corner: 0.23 * min(radius, height)).fill()
+        }
     }
 }

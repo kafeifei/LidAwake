@@ -193,9 +193,10 @@ final class ChargeLimitView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 94, height: 28))
         picker.frame = bounds
         picker.isBordered = false
-        picker.contentTintColor = NanoStyle.secondary
+        picker.contentTintColor = NanoStyle.ink
         picker.controlSize = .small
-        picker.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        picker.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        picker.imageHugsTitle = true
         picker.imagePosition = .imageTrailing
         picker.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 9, weight: .medium))
@@ -213,6 +214,16 @@ final class ChargeLimitView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let pill = NanoGauge.capsule(bounds.insetBy(dx: 0.5, dy: 0.5))
+        NSColor.white.withAlphaComponent(dark ? 0.09 : 0.55).setFill()
+        pill.fill()
+        NanoStyle.rim.withAlphaComponent(0.55).setStroke()
+        pill.lineWidth = NanoStyle.hairline(in: self)
+        pill.stroke()
+    }
 
     private func display(_ value: Int) {
         picker.title = "上限 \(value)%"

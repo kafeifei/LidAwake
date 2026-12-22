@@ -13,10 +13,10 @@ final class BatterySummaryViewTests: XCTestCase {
             adapterCapacityWatts: 96, systemLoadWatts: 18, externalInputWatts: 42, batteryWatts: 24
         )
         view.update(with: snapshot, chargeLimit: 80)
-        XCTAssertEqual(view.frame.size, NSSize(width: NanoDashboard.contentWidth, height: 84))
+        XCTAssertEqual(view.frame.size, NSSize(width: NanoDashboard.contentWidth, height: 126))
         let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
         let accessible = try XCTUnwrap(view.accessibilityLabel())
-        XCTAssertTrue(labels.contains("18m"))
+        XCTAssertTrue(labels.contains("充电中 · 还需 18 分钟"))
         XCTAssertTrue(accessible.contains("预计 18 分钟后充至 80%"))
         XCTAssertFalse(labels.contains { $0.contains("预计") })
         for text in ["72%", "42.0 / 96 W", "18.0 W", "+24.0 W"] {
@@ -26,7 +26,13 @@ final class BatterySummaryViewTests: XCTestCase {
         XCTAssertTrue(accessible.contains("适配器额定功率 96 W"))
         XCTAssertFalse(labels.contains("96 W"))
         let icons = view.subviews.compactMap { $0 as? NSImageView }.filter { $0.frame.minY >= 30 }
-        XCTAssertEqual(icons.map { $0.frame.midX }, [52, 156, 260])
+        let headings = view.subviews.compactMap { $0 as? NSTextField }.filter { $0.frame.minY == 69 }
+        XCTAssertEqual(headings.map(\.stringValue), ["电源输入", "整机功耗", "电池净功率"])
+        for (icon, title) in zip(icons, headings) {
+            XCTAssertLessThan(icon.frame.maxX, title.frame.minX)
+            XCTAssertEqual(icon.frame.midY, title.frame.midY, accuracy: 1)
+            XCTAssertLessThanOrEqual(title.intrinsicContentSize.width, title.frame.width)
+        }
         XCTAssertTrue(icons.allSatisfy { $0.image != nil })
         XCTAssertEqual(Set(icons.compactMap(\.toolTip)).count, 3)
         let input = try XCTUnwrap(view.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("/") })
@@ -46,8 +52,11 @@ final class BatterySummaryViewTests: XCTestCase {
     func testInputAndRatingCanDisappearIndependentlyWithoutChangingLayout() async throws {
         _ = NSApplication.shared
         let view = BatterySummaryView()
-        let values = view.subviews.compactMap { $0 as? NSTextField }.filter { $0.frame.minY > 30 }
-        XCTAssertEqual(values.map { $0.frame.midX }, [52, 156, 260])
+        let values = view.subviews.compactMap { $0 as? NSTextField }.filter { $0.frame.minY > 80 }
+        XCTAssertEqual(values.count, 3)
+        let frames = values.map(\.frame)
+        XCTAssertTrue(frames.allSatisfy(view.bounds.contains))
+        for (a, b) in zip(frames, frames.dropFirst()) { XCTAssertLessThan(a.maxX, b.minX) }
         let plug = try XCTUnwrap(values.first)
         let samples: [(Double?, Int?, Bool, String)] = [
             (139.8, 140, true, "139.8 / 140 W"),
@@ -65,6 +74,7 @@ final class BatterySummaryViewTests: XCTestCase {
                 timeToEmptyMinutes: nil, timeToFullMinutes: nil, adapterCapacityWatts: rating,
                 systemLoadWatts: 130.5, externalInputWatts: input, batteryWatts: -130.5
             ))
+            XCTAssertEqual(values.map(\.frame), frames)
             XCTAssertEqual(values.map(\.stringValue), [expected, "130.5 W", "-130.5 W"])
             XCTAssertTrue(values.allSatisfy { $0.intrinsicContentSize.width <= $0.frame.width })
             if !connected {
@@ -94,7 +104,7 @@ final class BatterySummaryViewTests: XCTestCase {
         XCTAssertEqual(labels.filter { $0 == "—" }.count, 4)
         XCTAssertFalse(try XCTUnwrap(view.accessibilityLabel()).contains("8.4 W"))
         XCTAssertTrue(try XCTUnwrap(view.accessibilityLabel()).contains("正在读取电池…"))
-        XCTAssertFalse(labels.contains("6h 17m"))
-        XCTAssertTrue(view.subviews.compactMap { $0 as? NSImageView }.filter { $0.frame.minY < 30 }.allSatisfy(\.isHidden))
+        XCTAssertFalse(labels.contains("剩余 6 小时 17 分钟"))
+        XCTAssertTrue(labels.contains("正在读取电池…"))
     }
 }

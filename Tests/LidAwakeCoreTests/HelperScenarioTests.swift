@@ -16,6 +16,7 @@ private final class SimulatedMac: HelperSystem {
     private(set) var sleepDisabledFlag = false
     private(set) var asleep = false
     private(set) var uptime: TimeInterval = 0
+    var rejectSleep = false
     private(set) var sleepRequests = 0
 
     // MARK: Things that happen to the Mac
@@ -40,8 +41,13 @@ private final class SimulatedMac: HelperSystem {
         asleep = false
     }
 
+    func returnToSleep() {
+        asleep = true
+    }
+
     /// A background wake: the Mac runs for a while with the lid still shut.
     func backgroundWake() {
+        if asleep { slept += 60 }
         asleep = false
     }
 
@@ -65,7 +71,12 @@ private final class SimulatedMac: HelperSystem {
     func batteryPercent() -> Int? { percent }
     func sleepDisabled() -> Bool? { sleepDisabledFlag }
     func clamshellClosed() -> Bool? { lidClosed }
-    func awakeUptime() -> TimeInterval { uptime }
+    private var slept: TimeInterval = 0
+
+    func wakeSample() -> WakeSample {
+        let continuous = UInt64((uptime + slept) * 1e9)
+        return WakeSample(uptimeNS: UInt64(uptime * 1e9), continuousBeforeNS: continuous, continuousAfterNS: continuous)
+    }
 
     func setSleepDisabled(_ disabled: Bool) -> String? {
         // Deliberately no clamshell evaluation here.
@@ -75,6 +86,7 @@ private final class SimulatedMac: HelperSystem {
 
     func requestSleep() -> String? {
         sleepRequests += 1
+        if rejectSleep { return "request rejected" }
         if sleepDisabledFlag {
             XCTFail("the helper asked for sleep while it keeps sleep disabled")
             return "sleep is disabled"
@@ -92,7 +104,8 @@ private final class Harness {
     private(set) var lastOutcome: HelperReconcileOutcome?
     private var reconciler: HelperReconciler
 
-    init(lidClosedGraceSeconds: TimeInterval = 30) {
+    init(lidClosedGraceSeconds: TimeInterval = 30, unplugAwakeMinutes: Int = 5) {
+        configuration = LidAwakeConfiguration(enabled: true, unplugAwakeMinutes: unplugAwakeMinutes)
         reconciler = HelperReconciler(lidClosedGraceSeconds: lidClosedGraceSeconds)
         helperRuns()
     }
@@ -112,8 +125,8 @@ private final class Harness {
         }
     }
 
-    func startBatterySession(minutes: Int) {
-        configuration.batteryAwakeUntil = now.addingTimeInterval(TimeInterval(minutes * 60))
+    func cancelCurrentUnplugGrace() {
+        configuration.unplugAwakeCancelToken = UUID().uuidString
         helperRuns()
     }
 }
@@ -123,7 +136,7 @@ final class HelperScenarioTests: XCTestCase {
 
     /// The incident: lid shut on AC, the plug is pulled, the Mac ran until the battery was empty.
     func testUnpluggingWithLidAlreadyShutPutsTheMacToSleep() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.closeLid()
         XCTAssertFalse(harness.mac.asleep, "on AC the Mac keeps running behind the lid")
         harness.wait(600)
@@ -140,7 +153,7 @@ final class HelperScenarioTests: XCTestCase {
     /// Guards the test itself: without the helper's own sleep request the model reproduces
     /// the incident, so the scenario above cannot pass by accident.
     func testModelStaysAwakeForeverWithoutTheSleepRequest() {
-        let harness = Harness(lidClosedGraceSeconds: .infinity)
+        let harness = Harness(lidClosedGraceSeconds: .infinity, unplugAwakeMinutes: 0)
         harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
@@ -150,40 +163,125 @@ final class HelperScenarioTests: XCTestCase {
         XCTAssertFalse(harness.mac.asleep)
     }
 
-    func testBatterySessionExpiringBehindShutLidPutsTheMacToSleep() {
+    func testDefaultFiveMinuteUnplugGraceBehindShutLidExpiresAndSleeps() {
         let harness = Harness()
+        harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
-        harness.startBatterySession(minutes: 30)
-        harness.mac.closeLid()
-        harness.wait(29 * 60)
-        XCTAssertFalse(harness.mac.asleep, "the session keeps the Mac running")
+        XCTAssertEqual(harness.mac.sleepDisabled(), true)
+
+        harness.wait(290)
+        XCTAssertFalse(harness.mac.asleep, "the default 5-minute grace keeps the Mac running")
         XCTAssertEqual(harness.mac.sleepRequests, 0)
 
-        harness.wait(2 * 60)
-
-        XCTAssertTrue(harness.mac.asleep)
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepDisabled(), false)
         XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .expired)
+
+        harness.wait(60)
+        XCTAssertTrue(harness.mac.asleep)
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
     }
 
-    func testBatterySessionEndingOnLowBatteryBehindShutLidPutsTheMacToSleep() {
+    func testReconnectingACMidGraceResetsCounterForNextUnplug() {
         let harness = Harness()
+        harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
-        harness.startBatterySession(minutes: 120)
+        harness.wait(240)
+        XCTAssertEqual(harness.mac.sleepDisabled(), true)
+
+        harness.mac.plugIn()
+        harness.helperRuns()
+        XCTAssertNil(harness.lastOutcome?.batteryAwakeUntil)
+        harness.wait(60)
+
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.wait(290)
+        XCTAssertFalse(harness.mac.asleep)
+        XCTAssertEqual(harness.mac.sleepDisabled(), true)
+        XCTAssertEqual(harness.mac.sleepRequests, 0)
+
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepDisabled(), false)
+        XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .expired)
+        harness.wait(60)
+        XCTAssertTrue(harness.mac.asleep)
+    }
+
+    func testExtendingAndCancellingActiveGraceBehindShutLid() {
+        let harness = Harness()
         harness.mac.closeLid()
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.wait(240)
+
+        harness.configuration.unplugAwakeMinutes = 30
+        harness.wait(600)
+        XCTAssertFalse(harness.mac.asleep)
+        XCTAssertEqual(harness.mac.sleepDisabled(), true)
+        XCTAssertEqual(harness.mac.sleepRequests, 0)
+
+        harness.cancelCurrentUnplugGrace()
+        XCTAssertEqual(harness.mac.sleepDisabled(), false)
+        XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .cancelled)
+        harness.wait(60)
+        XCTAssertTrue(harness.mac.asleep)
+    }
+
+    func testLowBatteryStopsGraceBehindShutLidAndResetsOnAC() {
+        let harness = Harness(unplugAwakeMinutes: 120)
+        harness.mac.closeLid()
+        harness.mac.unplug()
+        harness.helperRuns()
         harness.wait(600)
         XCTAssertFalse(harness.mac.asleep)
 
         harness.mac.percent = 20
-        harness.wait(60)
-
-        XCTAssertTrue(harness.mac.asleep)
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepDisabled(), false)
         XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .lowBattery)
+
+        // Rising battery while unplugged must not resurrect the stopped grace.
+        harness.mac.percent = 60
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepDisabled(), false)
+        XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .lowBattery)
+
+        harness.wait(40)
+        XCTAssertTrue(harness.mac.asleep)
+
+        // Reconnecting AC clears the low-battery stop reason for the next unplug.
+        harness.mac.plugIn()
+        harness.helperRuns()
+        harness.mac.unplug()
+        harness.helperRuns()
+        XCTAssertEqual(harness.mac.sleepDisabled(), true)
+        XCTAssertNil(harness.lastOutcome?.batteryAwakeStopReason)
+    }
+
+    func testShortBackgroundWakesAfterDefaultGraceExpiresDoNotAccumulate() {
+        let harness = Harness()
+        harness.mac.closeLid()
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.wait(300)
+        harness.wait(60)
+        XCTAssertTrue(harness.mac.asleep)
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
+
+        for _ in 0..<6 {
+            harness.mac.backgroundWake()
+            harness.helperRuns()
+            harness.wait(10)
+            harness.mac.returnToSleep()
+        }
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
     }
 
     func testBackgroundWakeLongerThanGraceIsSentBackToSleep() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
@@ -199,8 +297,69 @@ final class HelperScenarioTests: XCTestCase {
 
     // MARK: The helper must not put the Mac to sleep when it should run
 
+    func testShortBackgroundWakesDoNotAccumulate() {
+        let harness = Harness(unplugAwakeMinutes: 0)
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.mac.closeLid()
+        for _ in 0..<6 {
+            harness.mac.backgroundWake()
+            harness.helperRuns()
+            harness.wait(10)
+            harness.mac.returnToSleep()
+        }
+        XCTAssertEqual(harness.mac.sleepRequests, 0)
+    }
+
+    func testSleepBetweenChecksRestartsEntireGraceOnFirstWakeCheck() {
+        let harness = Harness(unplugAwakeMinutes: 0)
+        harness.mac.closeLid()
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.mac.stayAwake(for: 29.5)
+        harness.helperRuns()
+        harness.mac.returnToSleep()
+        harness.mac.backgroundWake()
+        harness.mac.stayAwake(for: 0.86)
+        harness.helperRuns()
+        XCTAssertEqual(harness.mac.sleepRequests, 0)
+        harness.wait(20)
+        XCTAssertEqual(harness.mac.sleepRequests, 0)
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
+    }
+
+    func testSleepDuringClockReadDiscardsPendingGrace() {
+        var enforcer = LidClosedSleepEnforcer()
+        func tick(_ uptime: UInt64, _ before: UInt64, _ after: UInt64) -> Bool {
+            enforcer.shouldRequestSleep(
+                powerSource: .battery, sleepDisabled: false, clamshellClosed: true,
+                sample: WakeSample(uptimeNS: uptime, continuousBeforeNS: before, continuousAfterNS: after)
+            )
+        }
+        XCTAssertFalse(tick(0, 0, 100))
+        XCTAssertFalse(tick(30_000_000_000, 30_000_000_000, 90_000_000_000))
+        XCTAssertFalse(tick(31_000_000_000, 90_999_999_900, 91_000_000_000))
+        XCTAssertTrue(tick(61_000_000_000, 121_000_000_000, 121_000_000_100))
+    }
+
+    func testRejectedSleepRetriesOnlyAfterAnotherGracePeriod() {
+        let harness = Harness(unplugAwakeMinutes: 0)
+        harness.mac.rejectSleep = true
+        harness.mac.closeLid()
+        harness.mac.unplug()
+        harness.helperRuns()
+        harness.wait(30)
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
+        harness.mac.rejectSleep = false
+        harness.wait(20)
+        XCTAssertEqual(harness.mac.sleepRequests, 1)
+        harness.wait(10)
+        XCTAssertEqual(harness.mac.sleepRequests, 2)
+    }
+
     func testShortBackgroundWakeIsLeftAlone() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.unplug()
         harness.helperRuns()
         harness.mac.closeLid()
@@ -223,7 +382,7 @@ final class HelperScenarioTests: XCTestCase {
     }
 
     func testOpenLidOnBatteryIsNeverPutToSleep() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.unplug()
         harness.helperRuns()
         harness.wait(3600)
@@ -234,7 +393,7 @@ final class HelperScenarioTests: XCTestCase {
     }
 
     func testReconnectingPowerWithinGraceCancelsTheSleepRequest() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
@@ -250,7 +409,7 @@ final class HelperScenarioTests: XCTestCase {
     }
 
     func testOpeningTheLidWithinGraceCancelsTheSleepRequest() {
-        let harness = Harness()
+        let harness = Harness(unplugAwakeMinutes: 0)
         harness.mac.closeLid()
         harness.mac.unplug()
         harness.helperRuns()
@@ -263,19 +422,6 @@ final class HelperScenarioTests: XCTestCase {
         XCTAssertEqual(harness.mac.sleepRequests, 0)
     }
 
-    func testActiveBatterySessionBehindShutLidKeepsRunning() {
-        let harness = Harness()
-        harness.mac.unplug()
-        harness.helperRuns()
-        harness.startBatterySession(minutes: 60)
-        harness.mac.closeLid()
-        harness.wait(30 * 60)
-
-        XCTAssertFalse(harness.mac.asleep)
-        XCTAssertEqual(harness.mac.sleepRequests, 0)
-        XCTAssertEqual(harness.lastOutcome?.mode, .awake)
-    }
-
     func testUnknownPowerSourceRestoresSleepWithoutForcingIt() {
         let harness = Harness()
         harness.mac.closeLid()
@@ -286,22 +432,6 @@ final class HelperScenarioTests: XCTestCase {
         XCTAssertEqual(harness.mac.sleepRequests, 0)
         XCTAssertEqual(harness.lastOutcome?.mode, .error)
         XCTAssertEqual(harness.lastOutcome?.detail, "unknown power source; restored normal sleep")
-    }
-
-    func testLowBatterySessionIsNotResurrectedByRecharging() {
-        let harness = Harness()
-        harness.mac.unplug()
-        harness.helperRuns()
-        harness.startBatterySession(minutes: 120)
-        harness.mac.percent = 20
-        harness.wait(10)
-        XCTAssertEqual(harness.mac.sleepDisabled(), false)
-
-        harness.mac.percent = 60
-        harness.wait(10)
-
-        XCTAssertEqual(harness.mac.sleepDisabled(), false)
-        XCTAssertEqual(harness.lastOutcome?.batteryAwakeStopReason, .lowBattery)
     }
 }
 

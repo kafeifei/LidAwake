@@ -55,6 +55,10 @@ final class LidAwakeCoreTests: XCTestCase {
         )
     }
 
+    func testHelperVersionIsEight() {
+        XCTAssertEqual(LidAwakeProtocol.helperVersion, 8)
+    }
+
     func testACDisablesSleep() {
         XCTAssertTrue(LidAwakePolicy.shouldDisableSleep(for: .ac))
         XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .ac, policyEnabled: false))
@@ -65,109 +69,311 @@ final class LidAwakeCoreTests: XCTestCase {
         XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .unknown))
     }
 
-    func testBatteryAwakeSessionLifetime() {
+    func testShouldDisableSleepTruthTable() {
+        XCTAssertTrue(LidAwakePolicy.shouldDisableSleep(for: .ac, policyEnabled: true, unplugGraceActive: false))
+        XCTAssertTrue(LidAwakePolicy.shouldDisableSleep(for: .ac, policyEnabled: true, unplugGraceActive: true))
+        XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .ac, policyEnabled: false, unplugGraceActive: true))
+
+        XCTAssertTrue(LidAwakePolicy.shouldDisableSleep(for: .battery, policyEnabled: true, unplugGraceActive: true))
+        XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .battery, policyEnabled: true, unplugGraceActive: false))
+        XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .battery, policyEnabled: false, unplugGraceActive: true))
+
+        XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .unknown, policyEnabled: true, unplugGraceActive: true))
+        XCTAssertFalse(LidAwakePolicy.shouldDisableSleep(for: .unknown, policyEnabled: false, unplugGraceActive: true))
+    }
+
+    func testUnplugAwakeDurationPresetsAndFormatting() {
+        XCTAssertEqual(UnplugAwakeDuration.allCases.map(\.minutes), [0, 5, 10, 15, 30, 60, 120])
+        XCTAssertEqual(UnplugAwakeDuration.off.title, "关闭")
+        XCTAssertEqual(UnplugAwakeDuration.fiveMinutes.title, "5 分钟")
+        XCTAssertEqual(UnplugAwakeDuration.oneHour.title, "1 小时")
+        XCTAssertEqual(UnplugAwakeDuration.twoHours.title, "2 小时")
+        XCTAssertEqual(UnplugAwakeDuration.title(forMinutes: -10), "关闭")
+        XCTAssertEqual(UnplugAwakeDuration.title(forMinutes: 45), "45 分钟")
+        XCTAssertEqual(UnplugAwakeDuration.title(forMinutes: 90), "1 小时 30 分钟")
+        XCTAssertEqual(UnplugAwakeDuration.title(forMinutes: 180), "2 小时")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 0), "")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 5), "5m")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 10), "10m")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 15), "15m")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 30), "30m")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 60), "1h")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 90), "1h30m")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 120), "2h")
+        XCTAssertEqual(UnplugAwakeDuration.shortTitle(forMinutes: 180), "2h")
+    }
+
+    func testRemainingDisplayMinutesBoundaries() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        XCTAssertFalse(
-            LidAwakePolicy.batteryAwakeSessionIsActive(
-                until: nil,
-                batteryPercent: 80,
-                minimumPercent: 20,
-                now: now
-            )
-        )
-        XCTAssertFalse(
-            LidAwakePolicy.batteryAwakeSessionIsActive(
-                until: now.addingTimeInterval(-1),
-                batteryPercent: 80,
-                minimumPercent: 20,
-                now: now
-            )
-        )
-        XCTAssertTrue(
-            LidAwakePolicy.batteryAwakeSessionIsActive(
-                until: now.addingTimeInterval(600),
-                batteryPercent: 80,
-                minimumPercent: 20,
-                now: now
-            )
-        )
-        XCTAssertFalse(
-            LidAwakePolicy.batteryAwakeSessionIsActive(
-                until: now.addingTimeInterval(600),
-                batteryPercent: 20,
-                minimumPercent: 20,
-                now: now
-            )
-        )
-        XCTAssertTrue(
-            LidAwakePolicy.batteryAwakeSessionIsActive(
-                until: now.addingTimeInterval(600),
-                batteryPercent: nil,
-                minimumPercent: 20,
-                now: now
-            )
-        )
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(-5), now: now), 0)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now, now: now), 0)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(1), now: now), 0)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(59), now: now), 0)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(60), now: now), 1)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(89), now: now), 1)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(90), now: now), 2)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(270), now: now), 5)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(300), now: now), 5)
+        XCTAssertEqual(LidAwakePolicy.remainingDisplayMinutes(until: now.addingTimeInterval(7_200), now: now), 120)
     }
 
-    func testActiveBatterySessionDisablesSleepExceptOnUnknownPower() {
-        XCTAssertTrue(
-            LidAwakePolicy.shouldDisableSleep(
-                for: .battery,
-                policyEnabled: true,
-                batteryAwakeSessionActive: true
-            )
-        )
-        XCTAssertFalse(
-            LidAwakePolicy.shouldDisableSleep(
-                for: .unknown,
-                policyEnabled: true,
-                batteryAwakeSessionActive: true
-            )
-        )
-        XCTAssertTrue(
-            LidAwakePolicy.shouldDisableSleep(
-                for: .ac,
-                policyEnabled: false,
-                batteryAwakeSessionActive: true
-            )
-        )
-        XCTAssertFalse(
-            LidAwakePolicy.shouldDisableSleep(
-                for: .battery,
-                policyEnabled: true,
-                batteryAwakeSessionActive: false
-            )
-        )
-    }
+    func testConfigurationDefaultsClampingLegacyDecodeAndRoundTrip() throws {
+        XCTAssertEqual(LidAwakeConfiguration().unplugAwakeMinutes, 5)
+        XCTAssertEqual(LidAwakeConfiguration(unplugAwakeMinutes: -10).unplugAwakeMinutes, 0)
+        XCTAssertEqual(LidAwakeConfiguration(unplugAwakeMinutes: 180).unplugAwakeMinutes, 120)
 
-    func testDecodesLegacyConfigurationWithoutBatterySessionFields() throws {
-        let configuration = try JSONDecoder().decode(
+        let minimalLegacy = try JSONDecoder().decode(
             LidAwakeConfiguration.self,
             from: Data(#"{"enabled":true}"#.utf8)
         )
-        XCTAssertTrue(configuration.enabled)
-        XCTAssertNil(configuration.batteryAwakeUntil)
-        XCTAssertEqual(configuration.batteryAwakeMinimumPercent, 20)
-    }
+        XCTAssertTrue(minimalLegacy.enabled)
+        XCTAssertEqual(minimalLegacy.unplugAwakeMinutes, 5)
+        XCTAssertNil(minimalLegacy.unplugAwakeCancelToken)
+        XCTAssertEqual(minimalLegacy.batteryAwakeMinimumPercent, 20)
 
-    func testConfigurationRoundTripPreservesBatteryAwakeUntil() throws {
+        let sessionLegacy = try JSONDecoder().decode(
+            LidAwakeConfiguration.self,
+            from: Data(#"{"enabled":true,"batteryAwakeUntil":"2026-12-20T12:00:00Z"}"#.utf8)
+        )
+        XCTAssertTrue(sessionLegacy.enabled)
+        XCTAssertEqual(sessionLegacy.unplugAwakeMinutes, 5)
+        XCTAssertNil(sessionLegacy.unplugAwakeCancelToken)
+        XCTAssertEqual(sessionLegacy.batteryAwakeMinimumPercent, 20)
+
+        let clampedDecoded = try JSONDecoder().decode(
+            LidAwakeConfiguration.self,
+            from: Data(#"{"enabled":true,"unplugAwakeMinutes":240}"#.utf8)
+        )
+        XCTAssertEqual(clampedDecoded.unplugAwakeMinutes, 120)
+
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        let original = LidAwakeConfiguration(
+            enabled: true,
+            unplugAwakeMinutes: 30,
+            unplugAwakeCancelToken: "cancel-1",
+            batteryAwakeMinimumPercent: 25
+        )
+        let decoded = try decoder.decode(LidAwakeConfiguration.self, from: encoder.encode(original))
+        XCTAssertEqual(decoded.enabled, true)
+        XCTAssertEqual(decoded.unplugAwakeMinutes, 30)
+        XCTAssertEqual(decoded.unplugAwakeCancelToken, "cancel-1")
+        XCTAssertEqual(decoded.batteryAwakeMinimumPercent, 25)
+    }
 
-        let until = Date(timeIntervalSince1970: 1_700_000_000)
-        let data = try encoder.encode(
-            LidAwakeConfiguration(enabled: true, batteryAwakeUntil: until)
-        )
-        let decoded = try decoder.decode(LidAwakeConfiguration.self, from: data)
-        let decodedUntil = try XCTUnwrap(decoded.batteryAwakeUntil)
+    func testHelperStatusDefaultsUnplugMinutesWhenOmitted() throws {
+        let legacyJSON = #"""
+        {
+            "version": 7,
+            "policyEnabled": true,
+            "mode": "awake",
+            "powerSource": "ac",
+            "sleepDisabled": true,
+            "batteryFlow": "charging",
+            "updatedAt": "2026-12-20T12:00:00Z",
+            "trigger": "startup"
+        }
+        """#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let status = try decoder.decode(HelperStatus.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(status.version, 7)
+        XCTAssertEqual(status.unplugAwakeMinutes, 5)
+    }
+
+    func testUnplugAwakeTrackerDefaultGraceAndExpiry() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var tracker = UnplugAwakeTracker()
+
         XCTAssertEqual(
-            decodedUntil.timeIntervalSince1970,
-            until.timeIntervalSince1970,
-            accuracy: 1
+            tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: nil, stopReason: nil)
         )
-        XCTAssertEqual(decoded.batteryAwakeMinimumPercent, 20)
+
+        let unplug = t0.addingTimeInterval(10)
+        let deadline = unplug.addingTimeInterval(300)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: unplug),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: deadline, stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 79, now: deadline.addingTimeInterval(-1)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: deadline, stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 78, now: deadline),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .expired)
+        )
+    }
+
+    func testUnplugAwakeTrackerResetsOnACMidCountdownAndAfterExpiry() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var tracker = UnplugAwakeTracker()
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0)
+        _ = tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0.addingTimeInterval(10))
+
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0.addingTimeInterval(200)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: nil, stopReason: nil)
+        )
+        let secondUnplug = t0.addingTimeInterval(220)
+        let secondDeadline = secondUnplug.addingTimeInterval(300)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: secondUnplug),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: secondDeadline, stopReason: nil)
+        )
+
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: secondDeadline),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .expired)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: secondDeadline.addingTimeInterval(10)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: nil, stopReason: nil)
+        )
+        let thirdUnplug = secondDeadline.addingTimeInterval(20)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: thirdUnplug),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: thirdUnplug.addingTimeInterval(300), stopReason: nil)
+        )
+    }
+
+    func testUnplugAwakeTrackerStartupOnBatteryAndZeroMinutes() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var coldBattery = UnplugAwakeTracker()
+        XCTAssertEqual(
+            coldBattery.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+
+        var zeroGrace = UnplugAwakeTracker()
+        _ = zeroGrace.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 0, batteryPercent: 80, now: t0)
+        XCTAssertEqual(
+            zeroGrace.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 0, batteryPercent: 80, now: t0.addingTimeInterval(5)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+    }
+
+    func testUnplugAwakeTrackerDurationChangesAndMaxCap() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var tracker = UnplugAwakeTracker()
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0)
+        let unplug = t0.addingTimeInterval(10)
+        _ = tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: unplug)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 80, now: unplug.addingTimeInterval(200)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug.addingTimeInterval(1_800), stopReason: nil)
+        )
+
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 180, batteryPercent: 80, now: unplug.addingTimeInterval(210)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug.addingTimeInterval(7_200), stopReason: nil)
+        )
+
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 2, batteryPercent: 80, now: unplug.addingTimeInterval(220)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .expired)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 60, batteryPercent: 80, now: unplug.addingTimeInterval(230)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .expired)
+        )
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: unplug.addingTimeInterval(300))
+        let unplug2 = unplug.addingTimeInterval(310)
+        _ = tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: unplug2)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 0, batteryPercent: 80, now: unplug2.addingTimeInterval(10)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+    }
+
+    func testUnplugAwakeTrackerLowBatteryCutoffAndReset() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        var tracker = UnplugAwakeTracker()
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 25, now: t0)
+        let unplug = t0.addingTimeInterval(10)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 25, now: unplug),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug.addingTimeInterval(1_800), stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 20, now: unplug.addingTimeInterval(20)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .lowBattery)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 30, now: unplug.addingTimeInterval(30)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .lowBattery)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 35, now: unplug.addingTimeInterval(40)),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: nil, stopReason: nil)
+        )
+        let unplug2 = unplug.addingTimeInterval(50)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 30, batteryPercent: 35, now: unplug2),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug2.addingTimeInterval(1_800), stopReason: nil)
+        )
+    }
+
+    func testUnplugAwakeTrackerCancelTokenPolicyUnknownAndClockJump() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        var tracker = UnplugAwakeTracker()
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stale", batteryPercent: 80, now: t0)
+        let unplug1 = t0.addingTimeInterval(10)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stale", batteryPercent: 80, now: unplug1),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug1.addingTimeInterval(600), stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stop-1", batteryPercent: 80, now: unplug1.addingTimeInterval(20)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: .cancelled)
+        )
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stop-1", batteryPercent: 80, now: unplug1.addingTimeInterval(30))
+        let unplug2 = unplug1.addingTimeInterval(40)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stop-1", batteryPercent: 80, now: unplug2),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: unplug2.addingTimeInterval(600), stopReason: nil)
+        )
+
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: false, unplugAwakeMinutes: 10, cancelToken: "stop-1", batteryPercent: 80, now: unplug2.addingTimeInterval(10)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, cancelToken: "stop-1", batteryPercent: 80, now: unplug2.addingTimeInterval(20)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: false, unplugAwakeMinutes: 10, batteryPercent: 80, now: unplug2.addingTimeInterval(30))
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, batteryPercent: 80, now: unplug2.addingTimeInterval(40)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 10, batteryPercent: 80, now: unplug2.addingTimeInterval(50))
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .unknown, policyEnabled: true, unplugAwakeMinutes: 10, batteryPercent: 80, now: unplug2.addingTimeInterval(60)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 10, batteryPercent: 80, now: unplug2.addingTimeInterval(70)),
+            UnplugAwakeDecision(shouldDisableSleep: false, activeUntil: nil, stopReason: nil)
+        )
+
+        _ = tracker.evaluate(powerSource: .ac, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0)
+        _ = tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: t0.addingTimeInterval(100))
+        let jumpedBack = t0.addingTimeInterval(-500)
+        XCTAssertEqual(
+            tracker.evaluate(powerSource: .battery, policyEnabled: true, unplugAwakeMinutes: 5, batteryPercent: 80, now: jumpedBack),
+            UnplugAwakeDecision(shouldDisableSleep: true, activeUntil: jumpedBack.addingTimeInterval(300), stopReason: nil)
+        )
     }
 
     func testParsesSleepDisabledFromPMSetOutput() {

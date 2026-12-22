@@ -29,7 +29,7 @@ final class NanoDashboardTests: XCTestCase {
         XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
         volume.update(output: .phones, state: .init(volumeTenths: -380))
         XCTAssertTrue(slider.isEnabled)
-        XCTAssertTrue(labels.contains { $0.stringValue == "-38.0 dB" })
+        XCTAssertTrue(labels.contains { $0.stringValue == "−38.0 dB" })
         volume.update(system: nil)
         XCTAssertFalse(slider.isEnabled)
         XCTAssertTrue(labels.contains { $0.stringValue == "无设备" })
@@ -112,5 +112,24 @@ final class NanoDashboardTests: XCTestCase {
             XCTAssertNotNil(rings.tiffRepresentation)
             XCTAssertTrue(NanoBar(metrics: [], snapshot: sample).image(beside: icon, appearance: appearance) === icon)
         }
+    }
+
+    @MainActor
+    func testRatesSurviveFontLookupFailureAfterFirstDraw() throws {
+        _ = NSApplication.shared
+        let appearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        func draw(_ bytes: UInt64) -> Data? {
+            let network = NetworkThroughput(bytesInPerSec: bytes, bytesOutPerSec: 0)
+            return NanoBar(metrics: [.network], snapshot: NanoSnapshot(network: network))
+                .image(beside: nil, appearance: appearance)?.tiffRepresentation
+        }
+        XCTAssertNotNil(draw(2048))
+
+        let selector = NSSelectorFromString("monospacedSystemFontOfSize:weight:")
+        let method = try XCTUnwrap(class_getClassMethod(NSFont.self, selector))
+        let missing: @convention(block) (AnyObject, CGFloat, CGFloat) -> AnyObject? = { _, _, _ in nil }
+        let original = method_setImplementation(method, imp_implementationWithBlock(missing))
+        defer { method_setImplementation(method, original) }
+        XCTAssertNotNil(draw(4096))
     }
 }

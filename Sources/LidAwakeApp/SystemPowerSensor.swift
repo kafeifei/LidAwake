@@ -50,9 +50,13 @@ private struct SMCKeyData {
 
 final class SystemPowerSensor {
     private static let readBytesCommand: UInt8 = 5
+    private static let readKeyAtIndexCommand: UInt8 = 8
     private static let readKeyInfoCommand: UInt8 = 9
     private static let kernelSelector: UInt32 = 2
     private static let floatDataType = fourCharacterCode("flt ")
+    private static let fixedTemperatureType = fourCharacterCode("sp78")
+    private static let fixedRPMType = fourCharacterCode("fpe2")
+    private static let fanCountType = fourCharacterCode("ui8 ")
     private static let systemTotalKey = fourCharacterCode("PSTR")
     private static let powerSupplyKey = fourCharacterCode("PD0R")
     private static let externalInputKey = fourCharacterCode("PDTR")
@@ -120,7 +124,57 @@ final class SystemPowerSensor {
         readWatts(key: Self.batteryRailKey)
     }
 
+    // Read only the key directory during discovery. Never fetch a value for
+    // an unknown key and never scan the directory on the one-second tick.
+    func temperatureKeys() -> [UInt32]? {
+        guard let (_, bytes) = readData(key: Self.fourCharacterCode("#KEY"),
+                                        requiredType: Self.fourCharacterCode("ui32")) else { return nil }
+        let count = withUnsafeBytes(of: bytes) { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+        guard (1...16_384).contains(count) else { return nil }
+        var keys: [UInt32] = []
+        for index in 0..<count {
+            var request = SMCKeyData()
+            request.command = Self.readKeyAtIndexCommand
+            request.data32 = index
+            guard let result = call(request), result.result == 0 else { return nil }
+            if result.key >> 24 == 0x54 { keys.append(result.key) } // T
+        }
+        return keys
+    }
+
+    func readSensor(_ key: UInt32) -> Double? {
+        guard let (info, bytes) = readData(key: key) else { return nil }
+        return withUnsafeBytes(of: bytes) { buffer in
+            let payload = UnsafeRawBufferPointer(rebasing: buffer.prefix(Int(info.dataSize)))
+            return Self.decodeSensor(type: info.dataType, bytes: payload)
+        }
+    }
+
+    static func decodeSensor(type: UInt32, bytes: UnsafeRawBufferPointer) -> Double? {
+        switch (type, bytes.count) {
+        case (floatDataType, 4):
+            let value = bytes.loadUnaligned(as: Float.self)
+            return value.isFinite ? Double(value) : nil
+        case (fixedTemperatureType, 2):
+            return Double(Int16(bigEndian: bytes.loadUnaligned(as: Int16.self))) / 256
+        case (fixedRPMType, 2):
+            return Double(UInt16(bigEndian: bytes.loadUnaligned(as: UInt16.self))) / 4
+        case (fanCountType, 1):
+            return Double(bytes[0])
+        default:
+            return nil
+        }
+    }
+
     private func readWatts(key: UInt32) -> Double? {
+        guard let (_, bytes) = readData(key: key, requiredType: Self.floatDataType) else { return nil }
+        return withUnsafeBytes(of: bytes) { buffer in
+            let value = buffer.loadUnaligned(as: Float.self)
+            return value.isFinite ? Double(value) : nil
+        }
+    }
+
+    private func readData(key: UInt32, requiredType: UInt32? = nil) -> (SMCKeyInfo, SMCKeyData.Bytes)? {
         let info: SMCKeyInfo
         if let keyInfo = keyInfoByKey[key] {
             info = keyInfo
@@ -130,25 +184,21 @@ final class SystemPowerSensor {
             request.command = Self.readKeyInfoCommand
             guard let response = call(request),
                   response.result == 0,
-                  response.keyInfo.dataSize == 4,
-                  response.keyInfo.dataType == Self.floatDataType else {
+                  (1...4).contains(response.keyInfo.dataSize) else {
                 return nil
             }
             info = response.keyInfo
             keyInfoByKey[key] = info
         }
 
+        if let requiredType, info.dataType != requiredType || info.dataSize != 4 { return nil }
         var request = SMCKeyData()
         request.key = key
         request.keyInfo = info
         request.command = Self.readBytesCommand
         guard let response = call(request), response.result == 0 else { return nil }
 
-        let value = withUnsafeBytes(of: response.bytes) { bytes in
-            bytes.loadUnaligned(as: Float.self)
-        }
-        guard value.isFinite else { return nil }
-        return Double(value)
+        return (info, response.bytes)
     }
 
     private func call(_ request: SMCKeyData) -> SMCKeyData? {
@@ -170,7 +220,7 @@ final class SystemPowerSensor {
         return result == KERN_SUCCESS ? response : nil
     }
 
-    private static func fourCharacterCode(_ value: String) -> UInt32 {
+    static func fourCharacterCode(_ value: String) -> UInt32 {
         value.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
     }
 }

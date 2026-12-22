@@ -65,10 +65,14 @@ final class ChargeLimitControllerTests: XCTestCase {
         let controller = try XCTUnwrap(ChargeLimitController(clientClass: TestChargeLimitClient.self))
         let limit = ChargeLimitView(controller: controller, limits: try controller.availableLimits())
         let volume = ADI2VolumeView()
-        let panel = NanoDashboard(battery: BatterySummaryView(), limit: limit, volume: volume)
+        let battery = BatterySummaryView()
+        let panel = NanoDashboard(battery: battery, limit: limit, volume: volume)
         XCTAssertTrue(panel.session.superview === panel)
         XCTAssertTrue(panel.subviews.allSatisfy { panel.bounds.contains($0.frame) })
-        XCTAssertLessThan(limit.frame.maxY, volume.frame.minY)
+        XCTAssertTrue(battery.frame.contains(limit.frame))
+        XCTAssertLessThan(limit.frame.maxY, panel.meters.frame.minY)
+        XCTAssertFalse(battery.subviews.contains { $0.convert($0.bounds, to: panel).intersects(limit.frame) })
+        XCTAssertLessThan(panel.meters.frame.maxY, volume.frame.minY)
         let picker = try XCTUnwrap(limit.subviews.compactMap { $0 as? NSButton }.first)
         var opened: NSMenu?
         limit.onShowMenu = { menu, sender in

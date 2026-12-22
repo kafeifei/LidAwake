@@ -80,6 +80,18 @@ for linked_rpath in "${linked_rpaths[@]}"; do
     esac
 done
 
+# SwiftPM's debug map contains absolute object and module paths. Strip only
+# the two bundled release copies, before signing, leaving local symbols intact.
+if [[ "$configuration" == release ]]; then
+    for binary in "$app_bundle/Contents/MacOS/LidAwake" "$app_bundle/Contents/Resources/LidAwakeHelper"; do
+        /usr/bin/strip -S -no_code_signature_warning "$binary"
+        if LC_ALL=C /usr/bin/grep -aFq -e "$project_dir/" -e "$HOME/" "$binary"; then
+            print -u2 "Local build path in release binary: ${binary:t}"
+            exit 1
+        fi
+    done
+fi
+
 typeset -a codesign_arguments
 codesign_arguments=(--force --sign "$sign_identity")
 if [[ "$sign_identity" != "-" ]]; then

@@ -13,6 +13,7 @@ final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
     private let keyboardDetail = NSTextField(labelWithString: "")
     var onKeyboardChange: ((Bool) -> Void)?
     var onChange: ((ADI2VolumeCurve) -> Void)?
+    var onClose: (() -> Void)?
 
     init() {
         let window = NSWindow(
@@ -87,6 +88,10 @@ final class ADI2CurveWindowController: NSWindowController, NSWindowDelegate {
         let curve = ADI2VolumeCurve.standard
         editor.update(curve: curve, currentTenths: editor.currentTenths)
         onChange?(curve)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onClose?()
     }
 }
 

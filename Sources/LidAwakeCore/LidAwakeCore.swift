@@ -1,7 +1,11 @@
 import Foundation
 
 public enum LidAwakeProtocol {
-    public static let helperVersion = 6
+    public static let helperVersion = 8
+    /// Build number of the last release before `helperVersion` changed. Clients older than
+    /// this get a gentle reminder instead of a silent relaunch into an administrator prompt.
+    /// Before releasing, raise it to the `VERSION` that first ships the current helper.
+    public static let helperMinimumAutoupdateVersion = "0.3.1"
     public static let helperLabel = "com.kafeifei.LidAwake.helper"
 }
 
@@ -79,27 +83,64 @@ public enum HelperPlistRenderer {
     }
 }
 
+public enum UnplugAwakeDuration: Int, CaseIterable, Sendable {
+    case off = 0
+    case fiveMinutes = 5
+    case tenMinutes = 10
+    case fifteenMinutes = 15
+    case thirtyMinutes = 30
+    case oneHour = 60
+    case twoHours = 120
+
+    public var minutes: Int { rawValue }
+    public var title: String { Self.title(forMinutes: rawValue) }
+    public var shortTitle: String { Self.shortTitle(forMinutes: rawValue) }
+
+    public static func title(forMinutes minutes: Int) -> String {
+        let clamped = LidAwakePolicy.clampedUnplugAwakeMinutes(minutes)
+        if clamped == 0 { return "关闭" }
+        if clamped % 60 == 0 { return "\(clamped / 60) 小时" }
+        if clamped > 60 { return "\(clamped / 60) 小时 \(clamped % 60) 分钟" }
+        return "\(clamped) 分钟"
+    }
+
+    public static func shortTitle(forMinutes minutes: Int) -> String {
+        let clamped = LidAwakePolicy.clampedUnplugAwakeMinutes(minutes)
+        if clamped == 0 { return "" }
+        if clamped % 60 == 0 { return "\(clamped / 60)h" }
+        if clamped > 60 { return "\(clamped / 60)h\(clamped % 60)m" }
+        return "\(clamped)m"
+    }
+}
+
 public struct LidAwakeConfiguration: Codable, Sendable {
     public var enabled: Bool
-    /// Expiry of the time-boxed "keep awake on battery" session; nil when no session was started.
-    public var batteryAwakeUntil: Date?
-    /// The battery session ends as soon as the charge drops to this percentage.
+    /// Minutes to keep the Mac awake after unplugging AC power (0 disables, max 120).
+    public var unplugAwakeMinutes: Int
+    /// Changing this token to a new non-nil value cancels the current unplug countdown once.
+    public var unplugAwakeCancelToken: String?
+    /// The unplug grace countdown ends as soon as the charge drops to this percentage.
     public var batteryAwakeMinimumPercent: Int
 
     public init(
         enabled: Bool = true,
-        batteryAwakeUntil: Date? = nil,
+        unplugAwakeMinutes: Int = LidAwakePolicy.defaultUnplugAwakeMinutes,
+        unplugAwakeCancelToken: String? = nil,
         batteryAwakeMinimumPercent: Int = 20
     ) {
         self.enabled = enabled
-        self.batteryAwakeUntil = batteryAwakeUntil
+        self.unplugAwakeMinutes = LidAwakePolicy.clampedUnplugAwakeMinutes(unplugAwakeMinutes)
+        self.unplugAwakeCancelToken = unplugAwakeCancelToken
         self.batteryAwakeMinimumPercent = batteryAwakeMinimumPercent
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        batteryAwakeUntil = try container.decodeIfPresent(Date.self, forKey: .batteryAwakeUntil)
+        let rawMinutes = try container.decodeIfPresent(Int.self, forKey: .unplugAwakeMinutes)
+            ?? LidAwakePolicy.defaultUnplugAwakeMinutes
+        unplugAwakeMinutes = LidAwakePolicy.clampedUnplugAwakeMinutes(rawMinutes)
+        unplugAwakeCancelToken = try container.decodeIfPresent(String.self, forKey: .unplugAwakeCancelToken)
         batteryAwakeMinimumPercent = try container.decodeIfPresent(
             Int.self,
             forKey: .batteryAwakeMinimumPercent
@@ -121,6 +162,144 @@ public struct LidAwakeConfiguration: Codable, Sendable {
 public enum BatteryAwakeStopReason: String, Codable, Sendable {
     case expired
     case lowBattery
+    case cancelled
+}
+
+public struct UnplugAwakeDecision: Equatable, Sendable {
+    public let shouldDisableSleep: Bool
+    public let activeUntil: Date?
+    public let stopReason: BatteryAwakeStopReason?
+
+    public init(
+        shouldDisableSleep: Bool,
+        activeUntil: Date?,
+        stopReason: BatteryAwakeStopReason?
+    ) {
+        self.shouldDisableSleep = shouldDisableSleep
+        self.activeUntil = activeUntil
+        self.stopReason = stopReason
+    }
+}
+
+public struct UnplugAwakeTracker: Sendable {
+    private var armedByAC = false
+    private var unpluggedAt: Date?
+    private var endedReason: BatteryAwakeStopReason?
+    private var hasInitializedCancelToken = false
+    private var handledCancelToken: String?
+
+    public init() {}
+
+    public mutating func evaluate(
+        powerSource: DetectedPowerSource,
+        policyEnabled: Bool,
+        unplugAwakeMinutes: Int,
+        cancelToken: String? = nil,
+        batteryPercent: Int?,
+        minimumBatteryPercent: Int = 20,
+        now: Date
+    ) -> UnplugAwakeDecision {
+        let graceMinutes = LidAwakePolicy.clampedUnplugAwakeMinutes(unplugAwakeMinutes)
+        let graceSeconds = TimeInterval(graceMinutes) * 60
+
+        if !hasInitializedCancelToken {
+            hasInitializedCancelToken = true
+            handledCancelToken = cancelToken
+        }
+
+        switch powerSource {
+        case .ac:
+            armedByAC = policyEnabled
+            unpluggedAt = nil
+            endedReason = nil
+            handledCancelToken = cancelToken
+            return UnplugAwakeDecision(
+                shouldDisableSleep: LidAwakePolicy.shouldDisableSleep(
+                    for: .ac,
+                    policyEnabled: policyEnabled
+                ),
+                activeUntil: nil,
+                stopReason: nil
+            )
+        case .unknown:
+            armedByAC = false
+            unpluggedAt = nil
+            endedReason = nil
+            handledCancelToken = cancelToken
+            return UnplugAwakeDecision(
+                shouldDisableSleep: false,
+                activeUntil: nil,
+                stopReason: nil
+            )
+        case .battery:
+            if armedByAC {
+                armedByAC = false
+                endedReason = nil
+                unpluggedAt = (policyEnabled && graceSeconds > 0) ? now : nil
+            }
+            let cancelledNow = cancelToken != nil && cancelToken != handledCancelToken
+            handledCancelToken = cancelToken
+
+            if var activeUnpluggedAt = unpluggedAt {
+                if !policyEnabled || graceSeconds == 0 {
+                    unpluggedAt = nil
+                    endedReason = nil
+                    return UnplugAwakeDecision(
+                        shouldDisableSleep: false,
+                        activeUntil: nil,
+                        stopReason: nil
+                    )
+                }
+                if cancelledNow {
+                    unpluggedAt = nil
+                    endedReason = .cancelled
+                    return UnplugAwakeDecision(
+                        shouldDisableSleep: false,
+                        activeUntil: nil,
+                        stopReason: .cancelled
+                    )
+                }
+                if now < activeUnpluggedAt {
+                    activeUnpluggedAt = now
+                    unpluggedAt = now
+                }
+                let deadline = activeUnpluggedAt.addingTimeInterval(graceSeconds)
+                if now >= deadline {
+                    unpluggedAt = nil
+                    endedReason = .expired
+                    return UnplugAwakeDecision(
+                        shouldDisableSleep: false,
+                        activeUntil: nil,
+                        stopReason: .expired
+                    )
+                }
+                if let batteryPercent, batteryPercent <= minimumBatteryPercent {
+                    unpluggedAt = nil
+                    endedReason = .lowBattery
+                    return UnplugAwakeDecision(
+                        shouldDisableSleep: false,
+                        activeUntil: nil,
+                        stopReason: .lowBattery
+                    )
+                }
+                return UnplugAwakeDecision(
+                    shouldDisableSleep: LidAwakePolicy.shouldDisableSleep(
+                        for: .battery,
+                        policyEnabled: policyEnabled,
+                        unplugGraceActive: true
+                    ),
+                    activeUntil: deadline,
+                    stopReason: nil
+                )
+            }
+
+            return UnplugAwakeDecision(
+                shouldDisableSleep: false,
+                activeUntil: nil,
+                stopReason: endedReason
+            )
+        }
+    }
 }
 
 public enum BatteryFlow: String, Codable, Sendable {
@@ -139,9 +318,10 @@ public struct HelperStatus: Codable, Sendable {
     public let adapterWatts: Int?
     public let batteryWatts: Double?
     public let batteryFlow: BatteryFlow
-    /// Expiry of the active battery session; nil when no session is running.
+    public let unplugAwakeMinutes: Int
+    /// Expiry of the active unplug grace countdown; nil when no countdown is running.
     public let batteryAwakeUntil: Date?
-    /// Why the configured battery session is not running; nil when there is none or it is active.
+    /// Why the unplug grace countdown ended; nil when there is none or it is active.
     public let batteryAwakeStopReason: BatteryAwakeStopReason?
     public let updatedAt: Date
     public let trigger: String
@@ -156,6 +336,7 @@ public struct HelperStatus: Codable, Sendable {
         adapterWatts: Int? = nil,
         batteryWatts: Double? = nil,
         batteryFlow: BatteryFlow = .unknown,
+        unplugAwakeMinutes: Int = LidAwakePolicy.defaultUnplugAwakeMinutes,
         batteryAwakeUntil: Date? = nil,
         batteryAwakeStopReason: BatteryAwakeStopReason? = nil,
         updatedAt: Date,
@@ -170,48 +351,66 @@ public struct HelperStatus: Codable, Sendable {
         self.adapterWatts = adapterWatts
         self.batteryWatts = batteryWatts
         self.batteryFlow = batteryFlow
+        self.unplugAwakeMinutes = LidAwakePolicy.clampedUnplugAwakeMinutes(unplugAwakeMinutes)
         self.batteryAwakeUntil = batteryAwakeUntil
         self.batteryAwakeStopReason = batteryAwakeStopReason
         self.updatedAt = updatedAt
         self.trigger = trigger
         self.detail = detail
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        policyEnabled = try container.decode(Bool.self, forKey: .policyEnabled)
+        mode = try container.decode(HelperMode.self, forKey: .mode)
+        powerSource = try container.decode(DetectedPowerSource.self, forKey: .powerSource)
+        sleepDisabled = try container.decodeIfPresent(Bool.self, forKey: .sleepDisabled)
+        adapterWatts = try container.decodeIfPresent(Int.self, forKey: .adapterWatts)
+        batteryWatts = try container.decodeIfPresent(Double.self, forKey: .batteryWatts)
+        batteryFlow = try container.decode(BatteryFlow.self, forKey: .batteryFlow)
+        let rawMinutes = try container.decodeIfPresent(Int.self, forKey: .unplugAwakeMinutes)
+            ?? LidAwakePolicy.defaultUnplugAwakeMinutes
+        unplugAwakeMinutes = LidAwakePolicy.clampedUnplugAwakeMinutes(rawMinutes)
+        batteryAwakeUntil = try container.decodeIfPresent(Date.self, forKey: .batteryAwakeUntil)
+        batteryAwakeStopReason = try container.decodeIfPresent(
+            BatteryAwakeStopReason.self,
+            forKey: .batteryAwakeStopReason
+        )
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        trigger = try container.decode(String.self, forKey: .trigger)
+        detail = try container.decodeIfPresent(String.self, forKey: .detail)
+    }
 }
 
 public enum LidAwakePolicy {
-    public static func shouldDisableSleep(
-        for powerSource: DetectedPowerSource,
-        policyEnabled: Bool = true
-    ) -> Bool {
-        shouldDisableSleep(
-            for: powerSource,
-            policyEnabled: policyEnabled,
-            batteryAwakeSessionActive: false
-        )
+    public static let defaultUnplugAwakeMinutes = 5
+    public static let maxUnplugAwakeMinutes = 120
+
+    public static func clampedUnplugAwakeMinutes(_ minutes: Int) -> Int {
+        min(max(minutes, 0), maxUnplugAwakeMinutes)
     }
 
-    /// The battery session is independent of `policyEnabled`, which only covers AC power.
-    /// An undetectable power source always restores normal sleep.
-    public static func shouldDisableSleep(
-        for powerSource: DetectedPowerSource,
-        policyEnabled: Bool,
-        batteryAwakeSessionActive: Bool
-    ) -> Bool {
-        (policyEnabled && powerSource == .ac)
-            || (batteryAwakeSessionActive && powerSource != .unknown)
+    public static func remainingDisplayMinutes(until: Date, now: Date) -> Int {
+        let remainingSeconds = max(0, Int(ceil(until.timeIntervalSince(now))))
+        guard remainingSeconds >= 60 else { return 0 }
+        return (remainingSeconds + 30) / 60
     }
 
-    /// An unknown battery percentage keeps the session alive; the helper's
-    /// "unknown power source restores sleep" path still guards the dangerous case.
-    public static func batteryAwakeSessionIsActive(
-        until: Date?,
-        batteryPercent: Int?,
-        minimumPercent: Int,
-        now: Date
+    public static func shouldDisableSleep(
+        for powerSource: DetectedPowerSource,
+        policyEnabled: Bool = true,
+        unplugGraceActive: Bool = false
     ) -> Bool {
-        guard let until, until > now else { return false }
-        if let batteryPercent, batteryPercent <= minimumPercent { return false }
-        return true
+        guard policyEnabled else { return false }
+        switch powerSource {
+        case .ac:
+            return true
+        case .battery:
+            return unplugGraceActive
+        case .unknown:
+            return false
+        }
     }
 
     /// With `SleepDisabled` set, closing the lid no longer sleeps the Mac, so the built-in

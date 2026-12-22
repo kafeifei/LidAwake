@@ -13,10 +13,62 @@ private func makeCurveShortcut(fontSize: CGFloat) -> NSButton {
     return button
 }
 
+/// Draw at AppKit's tracking position so dragging, keyboard steps and
+/// VoiceOver continue to use the system slider's own value and hit area.
+private final class VolumeSliderCell: NSSliderCell {
+    var desktop = false
+    var muted = false
+
+    override func drawBar(inside rect: NSRect, flipped: Bool) {
+        let thumb = knobRect(flipped: flipped)
+        let track = NSRect(x: rect.minX, y: thumb.midY - 3, width: rect.width, height: 6)
+        if desktop {
+            let rtl = controlView?.userInterfaceLayoutDirection == .rightToLeft
+            let x = rtl ? thumb.midX : track.minX + thumb.width / 2
+            let end = rtl ? track.maxX - thumb.width / 2 : thumb.midX
+            guard end > x else { return }
+            let tint = muted ? DesktopStyle.secondary : DesktopStyle.accent
+            tint.withAlphaComponent(isEnabled ? 1 : 0.35).setFill()
+            NanoGauge.capsule(NSRect(x: x, y: track.minY, width: end - x, height: track.height)).fill()
+            return
+        }
+        NanoStyle.volumeTrack.setFill()
+        NanoGauge.capsule(track).fill()
+        var progress = track
+        progress.size.width = max(0, min(thumb.midX, track.maxX) - track.minX)
+        if controlView?.userInterfaceLayoutDirection == .rightToLeft {
+            progress.origin.x = track.minX + progress.width
+            progress.size.width = track.maxX - progress.minX
+        }
+        NanoStyle.ink.withAlphaComponent(isEnabled ? 1 : 0.35).setFill()
+        NanoGauge.capsule(progress).fill()
+    }
+
+    override func drawKnob(_ knobRect: NSRect) {
+        let radius: CGFloat = desktop ? 10 : 8
+        let knob = NSBezierPath(ovalIn: NSRect(x: knobRect.midX - radius, y: knobRect.midY - radius,
+                                               width: 2 * radius, height: 2 * radius))
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowBlurRadius = 3
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.23)
+        shadow.set()
+        NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.65).setFill()
+        knob.fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
 /// Hold off on device echoes only while dragging this slider. A click on a
 /// different control must still move the thumb to the newly reported level.
 private final class ADI2Slider: NSSlider {
     private(set) var tracking = false
+    var limitAtTrailingEdge = false
+    var onAdjustment: ((DesktopVolumeAdjustment) -> Void)? {
+        didSet { scroll = DesktopVolumeScroll() }
+    }
+    private var scroll = DesktopVolumeScroll()
     var onEndTracking: (() -> Void)?
     private var pendingPosition: Double?
 
@@ -28,7 +80,42 @@ private final class ADI2Slider: NSSlider {
         }
     }
 
+    override func keyDown(with event: NSEvent) {
+        guard let onAdjustment, event.modifierFlags.intersection([.command, .control]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        guard isEnabled, !tracking else { return }
+        switch event.specialKey {
+        case .leftArrow, .downArrow: onAdjustment(.by(-5))
+        case .rightArrow, .upArrow: onAdjustment(.by(5))
+        case .pageDown: onAdjustment(.by(-50))
+        case .pageUp: onAdjustment(.by(50))
+        case .home: onAdjustment(.minimum)
+        case .end: onAdjustment(.ceiling)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let onAdjustment else { super.scrollWheel(with: event); return }
+        guard isEnabled, !tracking else { return }
+        if let step = scroll.step(x: event.scrollingDeltaX, y: event.scrollingDeltaY,
+                                  precise: event.hasPreciseScrollingDeltas,
+                                  phase: event.phase, momentum: event.momentumPhase) {
+            onAdjustment(.by(step))
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        // A slider's hit rect extends half a knob past its travel at each
+        // end. Keep the hatched tail inert except for the knob itself.
+        if limitAtTrailingEdge, let cell = cell as? NSSliderCell {
+            let point = convert(event.locationInWindow, from: nil)
+            let thumb = cell.knobRect(flipped: isFlipped)
+            let offset = userInterfaceLayoutDirection == .rightToLeft ? point.x : bounds.maxX - point.x
+            if offset < thumb.width / 2 && !thumb.contains(point) { return }
+        }
         tracking = true
         super.mouseDown(with: event)
         tracking = false
@@ -66,8 +153,7 @@ private final class VolumeStepButton: NSButton {
 
 /// Direct DAC controls stay usable without any keyboard registration.
 final class ADI2VolumeView: NSView {
-    private let deviceIcon = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "ADI-2")
+    private var outputSymbol = "speaker.wave.2.fill"
     private enum Route: Equatable { case dac(ADI2Output?), system(UInt32?) }
     private var route = Route.dac(nil)
     private var systemDevice: SystemVolume?
@@ -77,24 +163,38 @@ final class ADI2VolumeView: NSView {
     private let curveShortcut = makeCurveShortcut(fontSize: 10.5)
     var onOpenCurve: (() -> Void)?
     private let mute = NSButton()
+    private let volumeCell = VolumeSliderCell()
+    private let deviceLabel = NSTextField(labelWithString: "")
+    private lazy var backdrop = DesktopVolumeBackdrop(mute: mute, minus: quieter, plus: louder)
+    private let desktopLimit = DesktopLimitButton()
+    private var desktop = false
+    private var latestState: ADI2Controller.OutputState?
+    private var timedOut = false
     private let quieter = VolumeStepButton()
     private let louder = VolumeStepButton()
     private let slider = ADI2Slider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
     var onVolumeChanged: ((Int) -> Void)?
     var onButton: ((VolumeKey) -> Void)?
-    var curve = ADI2VolumeCurve.standard
+    var curve = ADI2VolumeCurve.standard {
+        didSet {
+            guard curve != oldValue, desktop, case .dac(let output) = route else { return }
+            if slider.tracking { changedDuringDrag = true }
+            if curve.ceilingTenths != oldValue.ceilingTenths { needsLayout = true }
+            update(output: output, state: latestState, timedOut: timedOut)
+        }
+    }
 
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: NanoDashboard.contentWidth, height: 34))
-        deviceIcon.contentTintColor = NanoStyle.secondary
-        titleLabel.textColor = NanoStyle.ink
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        addSubview(deviceIcon)
+        super.init(frame: NSRect(x: 0, y: 0, width: NanoDashboard.contentWidth - 10, height: 48))
+        mute.font = .systemFont(ofSize: 12, weight: .semibold)
+        slider.cell = volumeCell
+        slider.minValue = 0
+        slider.maxValue = 1
         slider.controlSize = .small
-        slider.trackFillColor = NanoStyle.ink
-        descriptionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        mute.imageHugsTitle = true
+        descriptionLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         descriptionLabel.textColor = NanoStyle.ink
         descriptionLabel.alignment = .right
         descriptionLabel.lineBreakMode = .byTruncatingTail
@@ -113,7 +213,7 @@ final class ADI2VolumeView: NSView {
         slider.action = #selector(sliderMoved)
         slider.isContinuous = true
         slider.setAccessibilityLabel("ADI-2 DAC 音量")
-        for view in [titleLabel, descriptionLabel, slider, mute, quieter, louder] as [NSView] {
+        for view in [mute, quieter, slider, louder, descriptionLabel] as [NSView] {
             addSubview(view)
         }
         update(output: nil, state: nil)
@@ -132,38 +232,138 @@ final class ADI2VolumeView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    func useDesktopCard(width: CGFloat) {
+        guard !desktop else { return }
+        desktop = true
+        setFrameSize(NSSize(width: width, height: 91))
+        addSubview(backdrop, positioned: .below, relativeTo: nil)
+        volumeCell.desktop = true
+        configureAdjustments(for: route)
+        slider.controlSize = .regular
+        deviceLabel.font = .systemFont(ofSize: 10.5, weight: .light)
+        deviceLabel.textColor = DesktopStyle.secondary
+        deviceLabel.lineBreakMode = .byTruncatingTail
+        deviceLabel.setAccessibilityElement(false)
+        addSubview(deviceLabel)
+        descriptionLabel.alignment = .left
+        desktopLimit.target = self
+        desktopLimit.action = #selector(openCurve)
+        for button in [quieter, louder] {
+            button.contentTintColor = DesktopStyle.ink
+            button.image = button.image?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        }
+        curveShortcut.removeFromSuperview()
+        switch route {
+        case .dac(let output): update(output: output, state: latestState, timedOut: timedOut)
+        case .system: update(system: systemDevice)
+        }
+        needsLayout = true
+    }
+
+    private var desktopTrack: DesktopVolumeTrack {
+        let ceiling: Int?
+        if case .dac = route { ceiling = curve.ceilingTenths } else { ceiling = nil }
+        return DesktopVolumeTrack(width: bounds.width, ceiling: ceiling,
+                                  reversed: slider.userInterfaceLayoutDirection == .rightToLeft)
+    }
+
+    private func layoutCard() {
+        let end = bounds.width
+        mute.frame = NSRect(x: 10, y: 13, width: 32, height: 32)
+        if desktopLimit.superview != nil {
+            desktopLimit.frame = NSRect(x: end - 77, y: 9, width: 74, height: 40)
+        }
+        let right = desktopLimit.superview == nil ? end - 10 : desktopLimit.frame.minX - 4
+        deviceLabel.frame = NSRect(x: 50, y: 8, width: right - 50, height: 15)
+        descriptionLabel.frame = NSRect(x: 50, y: 23, width: right - 50, height: 28)
+        quieter.frame = NSRect(x: 10, y: 57, width: 24, height: 24)
+        louder.frame = NSRect(x: end - 34, y: 57, width: 24, height: 24)
+        let knobWidth = volumeCell.knobRect(flipped: slider.isFlipped).width
+        let track = desktopTrack
+        slider.frame = track.sliderFrame(knobWidth: knobWidth)
+        backdrop.frame = bounds
+        slider.limitAtTrailingEdge = !track.blocked.isEmpty
+        backdrop.track = track
+        backdrop.needsDisplay = true
+    }
+
+    private func cardReading(_ value: String, title: String, strike: Bool) {
+        deviceLabel.stringValue = title
+        deviceLabel.toolTip = title
+        let suffix = value.hasSuffix(" dB") ? " dB" : value.hasSuffix("%") ? "%" : ""
+        let label = NSMutableAttributedString(attributedString: DesktopStyle.reading(
+            String(value.dropLast(suffix.count)), unit: suffix,
+            size: suffix.isEmpty ? 17 : 22, unitSize: 12
+        ))
+        if strike {
+            label.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue,
+                               range: NSRange(location: 0, length: label.length))
+        }
+        descriptionLabel.attributedStringValue = label
+        descriptionLabel.alphaValue = strike ? 0.55 : 1
+        descriptionLabel.setAccessibilityValue(strike ? "已静音，" + value : value)
+        volumeCell.muted = strike
+        slider.needsDisplay = true
+        backdrop.needsDisplay = true
+    }
+
     private func showCurveShortcut(_ visible: Bool) {
+        if desktop {
+            if case .dac(.some) = route {
+                desktopLimit.show(ceiling: curve.ceilingTenths, atLimit: visible)
+                if desktopLimit.superview == nil { addSubview(desktopLimit); needsLayout = true }
+            } else if desktopLimit.superview != nil {
+                desktopLimit.removeFromSuperview()
+                needsLayout = true
+            }
+            return
+        }
         guard visible != (curveShortcut.superview != nil) else { return }
         if visible { addSubview(curveShortcut) } else { curveShortcut.removeFromSuperview() }
         needsLayout = true
     }
 
     @objc private func openCurve() {
-        guard curveShortcut.superview != nil else { return }
+        guard curveShortcut.superview != nil || desktopLimit.superview != nil else { return }
         onOpenCurve?()
     }
 
     override func layout() {
         super.layout()
-        deviceIcon.frame = NSRect(x: 6, y: 7, width: 19, height: 20)
-        titleLabel.frame = NSRect(x: 29, y: 8, width: 44, height: 18)
-        let start: CGFloat = titleLabel.isHidden ? 31 : 75
-        quieter.frame = NSRect(x: start, y: 4, width: 21, height: 26)
-        let plusX = bounds.width - 114
-        slider.frame = NSRect(x: start + 23, y: 6, width: max(0, plusX - 25 - start), height: 22)
-        louder.frame = NSRect(x: plusX, y: 4, width: 21, height: 26)
-        let readingX = louder.frame.maxX
-        if curveShortcut.superview != nil {
-            descriptionLabel.frame = NSRect(x: readingX, y: 0, width: 63, height: 17)
-            curveShortcut.frame = NSRect(x: readingX, y: 17, width: 63, height: 17)
-        } else {
-            descriptionLabel.frame = NSRect(x: readingX, y: 8, width: 63, height: 18)
+        if desktop { layoutCard(); return }
+        let isSystem: Bool
+        if case .system = route { isSystem = true } else { isSystem = false }
+        mute.frame = NSRect(x: 0, y: 9, width: isSystem ? 28 : 72, height: 30)
+        let start = mute.frame.maxX + 3
+        let readingWidth: CGFloat = isSystem ? (systemDevice?.canAdjust == true ? 45 : 58) : 70
+        let plusX = bounds.width - readingWidth - 28
+        quieter.frame = NSRect(x: start, y: 9, width: 26, height: 30)
+        slider.frame = NSRect(x: start + 27, y: 11, width: max(0, plusX - 28 - start), height: 26)
+        louder.frame = NSRect(x: plusX, y: 9, width: 26, height: 30)
+        let readingX = bounds.width - readingWidth
+        let hasShortcut = curveShortcut.superview != nil
+        descriptionLabel.frame = NSRect(x: readingX, y: hasShortcut ? 4 : 15, width: readingWidth, height: 18)
+        if hasShortcut {
+            curveShortcut.frame = NSRect(x: readingX, y: 23, width: readingWidth, height: 20)
         }
-        mute.frame = NSRect(x: bounds.width - 29, y: 4, width: 24, height: 26)
+    }
+
+    private func configureAdjustments(for next: Route) {
+        guard desktop, case .dac(.some) = next else {
+            slider.onAdjustment = nil
+            return
+        }
+        slider.onAdjustment = { [weak self] adjustment in
+            guard let self, self.route == next, let state = self.latestState, !state.locked,
+                  let value = state.volumeTenths,
+                  let target = adjustment.target(from: value, ceiling: self.curve.ceilingTenths) else { return }
+            self.onVolumeChanged?(target)
+        }
     }
 
     private func select(_ next: Route, symbol: String, title: String, detail: String) {
         if route != next {
+            if desktop { configureAdjustments(for: next) }
             if slider.tracking { changedDuringDrag = true }
             quieter.cancelHold()
             louder.cancelHold()
@@ -171,27 +371,31 @@ final class ADI2VolumeView: NSView {
         }
         route = next
         let name = title + " · " + detail
-        deviceIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
-        titleLabel.stringValue = title
-        if case .system = next { titleLabel.isHidden = true } else { titleLabel.isHidden = false }
-        if deviceIcon.toolTip != name {
-            deviceIcon.toolTip = name
-            titleLabel.toolTip = name
+        outputSymbol = symbol
+        if !desktop, case .dac = next {
+            mute.title = title
+            mute.imagePosition = .imageLeading
+        } else {
+            mute.title = ""
+            mute.imagePosition = .imageOnly
+        }
+        if slider.toolTip != name {
             slider.toolTip = name
             slider.setAccessibilityLabel(title + " " + detail + " 音量")
         }
     }
 
     func update(system device: SystemVolume?) {
-        showCurveShortcut(false)
+        if systemDevice?.canAdjust != device?.canAdjust { needsLayout = true }
         systemDevice = device
         let name = device?.name ?? "无输出"
         let symbol: String
         if name.localizedCaseInsensitiveContains("airpods max") { symbol = "headphones" }
         else if name.localizedCaseInsensitiveContains("airpods") { symbol = "airpods" }
         else if name.contains("耳机") || name.localizedCaseInsensitiveContains("headphone") { symbol = "headphones" }
-        else { symbol = "hifispeaker" }
+        else { symbol = "speaker.wave.2.fill" }
         select(.system(device?.device), symbol: symbol, title: "系统", detail: name)
+        showCurveShortcut(false)
         let level = device?.level.map(Double.init)
         let canAdjust = device?.canAdjust == true && level != nil
         slider.isEnabled = canAdjust
@@ -205,7 +409,11 @@ final class ADI2VolumeView: NSView {
         if muted { text = "已静音" }
         else if canAdjust, let value { text = value }
         else { text = device == nil ? "无设备" : "固定音量" }
-        descriptionLabel.stringValue = text
+        if desktop {
+            cardReading(text, title: "系统 · " + name, strike: false)
+        } else {
+            descriptionLabel.stringValue = text
+        }
         let detail = canAdjust ? text : (device == nil ? "没有可用的输出设备" : "此设备不支持系统调音，请使用设备音量控制")
         descriptionLabel.toolTip = detail
         slider.setAccessibilityValue(detail)
@@ -213,9 +421,11 @@ final class ADI2VolumeView: NSView {
 
     func update(output: ADI2Output?, state: ADI2Controller.OutputState?, timedOut: Bool = false) {
         systemDevice = nil
+        latestState = state
+        self.timedOut = timedOut
         let symbol: String
         switch output {
-        case .line: symbol = "speaker.wave.2"
+        case .line: symbol = "speaker.wave.2.fill"
         case .phones: symbol = "headphones"
         case .iem: symbol = "earpods"
         case nil: symbol = "hifispeaker"
@@ -235,25 +445,35 @@ final class ADI2VolumeView: NSView {
         let text: String
         if let output, let tenths = state?.volumeTenths {
             text = muted ? "已静音" : ADI2Volume.text(tenths)
-            if locked { titleLabel.stringValue = "已锁定" }
+            if locked && !desktop { mute.title = "已锁定" }
             slider.setAccessibilityLabel("ADI-2 " + output.title + " 音量")
             slider.displayPosition(curve.position(tenths))
         } else {
             text = timedOut ? "检查 MIDI" : "读取中…"
             slider.displayPosition(0)
         }
-        descriptionLabel.stringValue = text
+        if desktop {
+            let value = ready ? ADI2Volume.text(level).replacingOccurrences(of: "-", with: "−") : text
+            let title = "ADI-2 DAC" + (output.map { " · " + $0.title } ?? "")
+            cardReading(value, title: title + (locked ? " · 已锁定" : ""), strike: ready && muted)
+        } else {
+            descriptionLabel.stringValue = text
+        }
         descriptionLabel.toolTip = locked ? "请在 ADI-2 上关闭 Lock Volume" : text
         slider.setAccessibilityValue(text)
     }
 
     private func updateMute(enabled: Bool, muted: Bool) {
         mute.isEnabled = enabled
+        if desktop { backdrop.muted = muted }
         let muteLabel = muted ? "取消静音" : "静音"
-        mute.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                             accessibilityDescription: muteLabel)
-        mute.contentTintColor = muted ? .controlAccentColor : NanoStyle.ink
-        mute.toolTip = muteLabel
+        mute.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : outputSymbol,
+                             accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        mute.contentTintColor = desktop ? (muted ? DesktopStyle.red : DesktopStyle.ink)
+            : (muted ? .controlAccentColor : NanoStyle.ink)
+        mute.toolTip = [slider.toolTip, muteLabel].compactMap { $0 }.joined(separator: " · ")
+        mute.setAccessibilityHelp(slider.toolTip)
         mute.setAccessibilityLabel(muteLabel)
     }
 

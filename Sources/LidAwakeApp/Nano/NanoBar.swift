@@ -53,6 +53,12 @@ struct NanoBar: Equatable {
 
     private static let rateWidth: CGFloat = 32
     private static let rateGap: CGFloat = 9
+    // Keep one font for the life of the app. Crash reports point to a rare nil
+    // from this nonnull API during a redraw, which makes text drawing abort.
+    private static let rateAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 9, weight: .medium),
+        .foregroundColor: NSColor.labelColor,
+    ]
 
     /// A single native status button keeps the battery, Sparkle badge and
     /// monitors together. With no gauges or rates, keep its template image.
@@ -98,10 +104,7 @@ struct NanoBar: Equatable {
     }
 
     private func drawRate(_ arrow: String, _ value: String, y: CGFloat) {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9, weight: .medium),
-            .foregroundColor: NSColor.labelColor,
-        ]
+        let attributes = Self.rateAttributes
         let text = value as NSString
         let x = Self.rateWidth - ceil(text.size(withAttributes: attributes).width)
         (arrow as NSString).draw(at: NSPoint(x: 0, y: y), withAttributes: attributes)

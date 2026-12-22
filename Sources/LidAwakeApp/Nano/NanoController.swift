@@ -32,7 +32,7 @@ final class NanoController: NSObject {
         queue.async { [weak self, sampler] in
             let sample = sampler.sample(visible, menuOpen: open, now: now)
             let power = open ? sampler.power.sample() : ChipPower()
-            let total = open && !hasBattery ? sampler.desktopSensor?.readSystemWatts() : systemWatts
+            let total = open && !hasBattery ? sampler.sensor?.readSystemWatts() : systemWatts
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.busy = false

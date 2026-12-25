@@ -2,6 +2,11 @@
 
 All notable changes to lidawake are documented in this file.
 
+## Unreleased
+
+- Fix the Magic Keyboard volume keys no longer controlling the ADI-2 after a login session ends abruptly. A key mapping left by the previous run is now cleared and set up again instead of being treated as someone else's. Mappings from other tools are still left alone.
+- Keep volume key status changes in the system log so failures can be traced afterwards.
+
 ## 0.3.2 - 2026-12-22
 
 - Keep a MacBook running for a while after it is unplugged. The default is 5 minutes, adjustable from off to 2 hours next to the “合盖运行” switch. Plugging in again resets it. It ends early below 20% battery or when you stop it. This replaces the manual timed battery session.

@@ -40,6 +40,7 @@ final class MagicKeyboardVolumeTests: XCTestCase {
     private var guardAvailable = true
     private var guards: [TestVolumeGuard] = []
     private var enumerations = 0
+    private var inUseElsewhere = false
     private lazy var devices: [VolumeKeyboard] = [device]
     private lazy var mapped = MappedVolumeKeys(keyboards: { [unowned self] in
         self.enumerations += 1
@@ -50,7 +51,7 @@ final class MagicKeyboardVolumeTests: XCTestCase {
         let item = TestVolumeGuard()
         self.guards.append(item)
         return item
-    })
+    }, inUseElsewhere: { [unowned self] in self.inUseElsewhere })
 
     private func refresh(_ mode: VolumeKeyMode = .mappedKeys, connected: Bool = true,
                          isDefault: Bool = true, valid: Bool = true, paused: Bool = false) -> VolumeKeyStatus {
@@ -107,7 +108,8 @@ final class MagicKeyboardVolumeTests: XCTestCase {
 
     func testNeverOverwritesExistingOrUnreadableTables() {
         let existing = [["example": UInt64(1)]]
-        for original in [existing, MappedVolumeKeys.rows, nil] {
+        let partial = Array(MappedVolumeKeys.rows.dropLast())
+        for original in [existing, MappedVolumeKeys.rows + existing, partial, nil] {
             device.mappings = original
             XCTAssertNotNil(refresh().problem)
             mapped.stop()
@@ -116,6 +118,39 @@ final class MagicKeyboardVolumeTests: XCTestCase {
         XCTAssertTrue(device.writes.isEmpty)
         XCTAssertTrue(guards.isEmpty)
         XCTAssertEqual(keys.starts, 0)
+    }
+
+    func testLeftoverMappingFromAnEndedSessionIsClearedAndWrittenAgain() {
+        // The service may return the rows in any order.
+        device.mappings = MappedVolumeKeys.rows.reversed()
+        XCTAssertEqual(refresh(), .mappingRunning)
+        XCTAssertEqual(device.writes, [[], MappedVolumeKeys.rows])
+        XCTAssertTrue(keys.isRunning)
+        XCTAssertTrue(guards[0].alive)
+        XCTAssertEqual(refresh(paused: true), .mappingPaused)
+        XCTAssertEqual(device.mappings, [])
+        XCTAssertEqual(refresh(), .mappingRunning)
+    }
+
+    func testLeftoverMappingWaitsForItsOwnerWithoutBlockingRetries() {
+        device.mappings = MappedVolumeKeys.rows
+        inUseElsewhere = true
+        for _ in 0..<2 { XCTAssertNotNil(refresh().problem) }
+        XCTAssertTrue(device.writes.isEmpty)
+        XCTAssertEqual(device.mappings, MappedVolumeKeys.rows)
+        XCTAssertEqual(keys.starts, 0)
+        inUseElsewhere = false
+        XCTAssertEqual(refresh(), .mappingRunning)
+    }
+
+    func testLeftoverMappingThatCannotBeClearedReportsFailure() {
+        device.mappings = MappedVolumeKeys.rows
+        device.allowWrite = false
+        XCTAssertNotNil(refresh().problem)
+        XCTAssertNotNil(refresh().problem)
+        XCTAssertEqual(device.writes.count, 1)
+        XCTAssertFalse(keys.isRunning)
+        XCTAssertTrue(guards.isEmpty)
     }
 
     func testNoAutomaticChoiceBetweenTwoKeyboardsAndNoKeysReservedWhenDisconnected() {

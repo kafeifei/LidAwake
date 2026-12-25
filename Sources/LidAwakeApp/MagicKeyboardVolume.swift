@@ -2,6 +2,7 @@ import Carbon.HIToolbox
 import Foundation
 import IOKit.hid
 import IOKit.hidsystem
+import OSLog
 
 /// Maps only consumer-page volume usages on one Magic Keyboard. There are no
 /// input callbacks here. Hot keys are reserved before changing the HID table.
@@ -93,7 +94,26 @@ final class MappingCleanup: VolumeMappingGuard {
     }
 }
 
+/// A leftover mapping may only be cleared once nobody is using it. Another running
+/// copy of the app and a cleanup process that hasn't finished both share this
+/// executable name.
+enum MappingOwners {
+    static func anotherIsRunning() -> Bool {
+        guard let name = Bundle.main.executableURL?.lastPathComponent else { return true }
+        var pids = [pid_t](repeating: 0, count: Int(max(proc_listallpids(nil, 0), 0)) + 64)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        // Leave the mapping alone if the check itself fails.
+        guard count > 0 else { return true }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return pids.prefix(Int(count)).contains { pid in
+            guard pid > 0, pid != getpid(), proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+            return URL(fileURLWithPath: String(cString: path)).lastPathComponent == name
+        }
+    }
+}
+
 final class MappedVolumeKeys: VolumeKeyListening {
+    private static let log = Logger(subsystem: "com.kafeifei.LidAwake", category: "ADI2")
     static let signature: OSType = 0x4C414D4B // LAMK
     static let rows = [0xE2, 0xEA, 0xE9].enumerated().map { offset, usage in
         ["HIDKeyboardModifierMappingSrc": (UInt64(12) << 32) | UInt64(usage),
@@ -109,6 +129,7 @@ final class MappedVolumeKeys: VolumeKeyListening {
     private let keyboards: () -> [VolumeKeyboard]
     private let reserve: VolumeKeyListening
     private let protect: (UInt64) -> VolumeMappingGuard?
+    private let inUseElsewhere: () -> Bool
     private var keyboard: VolumeKeyboard?
     private var cleanup: VolumeMappingGuard?
     private var blocked = false
@@ -118,7 +139,8 @@ final class MappedVolumeKeys: VolumeKeyListening {
 
     convenience init() {
         let hotKeys = VolumeShortcuts(keys: Self.bindings, ownerID: Self.signature)
-        self.init(keyboards: { MagicKeyboard.connected() }, reserve: hotKeys, protect: MappingCleanup.init)
+        self.init(keyboards: { MagicKeyboard.connected() }, reserve: hotKeys, protect: MappingCleanup.init,
+                  inUseElsewhere: MappingOwners.anotherIsRunning)
         hotKeys.onPress = { [weak self] binding in
             guard let self, self.isRunning else { return }
             self.onPress?(binding)
@@ -128,15 +150,20 @@ final class MappedVolumeKeys: VolumeKeyListening {
     }
 
     init(keyboards: @escaping () -> [VolumeKeyboard], reserve: VolumeKeyListening,
-         protect: @escaping (UInt64) -> VolumeMappingGuard?) {
+         protect: @escaping (UInt64) -> VolumeMappingGuard?, inUseElsewhere: @escaping () -> Bool) {
         self.keyboards = keyboards
         self.reserve = reserve
         self.protect = protect
+        self.inUseElsewhere = inUseElsewhere
     }
 
     var isRunning: Bool {
         guard reserve.isRunning, cleanup?.alive == true, let table = keyboard?.mappings else { return false }
-        return table.count == Self.rows.count && Self.rows.allSatisfy(table.contains)
+        return Self.isOwnTable(table)
+    }
+
+    private static func isOwnTable(_ table: [[String: UInt64]]) -> Bool {
+        table.count == rows.count && rows.allSatisfy(table.contains)
     }
 
     @discardableResult
@@ -156,6 +183,18 @@ final class MappedVolumeKeys: VolumeKeyListening {
         }
         guard candidates.count == 1, let candidate = candidates.first else {
             return fail("检测到多把 Magic Keyboard，请只连接一把再试。")
+        }
+        if let table = candidate.mappings, Self.isOwnTable(table) {
+            // A login session that ends abruptly can take the app and its cleanup process
+            // down together. The rows outlive both. Always clear and write them again:
+            // after WindowServer restarts they read back fine but may no longer apply.
+            guard !inUseElsewhere() else {
+                // Not a conflict. The next refresh tries again.
+                failure = "音量键映射正由另一个 lidawake 进程使用，稍后会自动重试。"
+                return false
+            }
+            guard Self.removeOwnedRows(from: candidate) else { return fail("上次遗留的键位映射未能清除。") }
+            Self.log.notice("Cleared a volume key mapping left by a previous run")
         }
         guard candidate.mappings == [] else { return fail("键盘已有自定义映射，已保留原设置。") }
         guard reserve.start(), reserve.isRunning else { return fail("F18、F19 或 F20 已被占用。") }

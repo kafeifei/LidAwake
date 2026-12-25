@@ -18,7 +18,7 @@ private final class StubShortcuts: VolumeKeyListening {
 
 final class VolumeKeyTests: XCTestCase {
     private let shortcuts = StubShortcuts()
-    private let mapped = MappedVolumeKeys(keyboards: { [] }, reserve: StubShortcuts(), protect: { _ in nil })
+    private let mapped = MappedVolumeKeys(keyboards: { [] }, reserve: StubShortcuts(), protect: { _ in nil }, inUseElsewhere: { false })
 
     private func refresh(
         mode: VolumeKeyMode = .shortcuts,

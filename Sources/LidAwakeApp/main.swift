@@ -1123,7 +1123,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         guard status != volumeKeyStatus else { return }
         let previous = volumeKeyStatus
         volumeKeyStatus = status
-        volumeLog.info("Volume keys: \(String(describing: status), privacy: .public)")
+        // Info messages aren't kept on disk. Status changes are rare and explain later reports.
+        volumeLog.notice("Volume keys: \(String(describing: status), privacy: .public)")
         if adi2CurveWindow.window?.isVisible == true { updateKeyboardSetting() }
         if previous.isRunning, status == .checkMIDI {
             volumeHUD.showNotice(title: "ADI-2 暂无响应", detail: "检查 USB 连接和 MIDI Control", success: false)
